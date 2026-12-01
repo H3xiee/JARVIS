@@ -92,6 +92,7 @@ def _calendar_errors(fn):
 
 
 class CalendarAgent(BaseAgent):
+    area_summary = "Google Calendar: agenda, free time, create / move / delete events, invites"
     name = "calendar"
     description = ("Google Calendar: what's on a day, free time, conflicts, schedule / move / delete events, and "
                    "everything related to a meeting (its email thread and files)")

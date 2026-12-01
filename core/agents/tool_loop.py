@@ -60,6 +60,7 @@ Rules:
 - Describe only what the tools actually did (reading a file is not opening it; drafting is not sending).
 - If the request is ambiguous (which person, which file, which email), ask the operator one short question instead of guessing.
 - Do only what was asked. When finished, reply without calling any tool.
+- If the tools you need aren't listed, call more_tools with the area first (it adds them; it does nothing else).
 Now: {now}.{extra}"""
 
 
@@ -68,7 +69,8 @@ class ToolLoop:
                  origin: str = "user", budget: Optional[Budget] = None, context_lines: Optional[List[str]] = None,
                  event_data: Any = None, say: Optional[Callable[[str], None]] = None,
                  audit: Optional[Callable[..., Any]] = None, pending_lookup: Optional[Callable[[dict], Optional[str]]] = None,
-                 on_outcome: Optional[Callable[[str, bool, str], None]] = None):
+                 on_outcome: Optional[Callable[[str, bool, str], None]] = None,
+                 deferred: Optional[Dict[str, tuple]] = None):
         self.run_id = run_id
         self.goal = goal
         self.origin = origin
@@ -77,6 +79,12 @@ class ToolLoop:
             if spec.name in self.tools:
                 raise ValueError(f"duplicate tool name {spec.name!r}")
             self.tools[spec.name] = spec
+        # Areas whose tools are not in this run's catalogue yet: {area: (one-line description, [ToolSpec])}.
+        # Sending every agent's tools on every call costs ~8.5k tokens, more than a free-tier per-minute
+        # budget, so only the request's own areas are sent and the model loads others when it needs them.
+        self.deferred: Dict[str, tuple] = {a: v for a, v in (deferred or {}).items() if v and v[1]}
+        if self.deferred:
+            self.tools["more_tools"] = self._more_tools_spec()
         self.llm = llm
         self.budget = budget or Budget()
         self.nonce = new_nonce()
@@ -118,6 +126,7 @@ class ToolLoop:
         self.completed_actions: List[str] = []  # summaries of [action] tools that succeeded this run
         self.memory_used = False
         self.tool_failures: Dict[str, str] = {}  # tool -> last failure summary (execution history)
+        self.drafted: List[str] = []             # [draft] tools that succeeded (prepared, not done)
 
     def add_memory(self, trusted_lines: Optional[List[str]] = None, untrusted: str = "") -> None:
         """Long-term memory relevant to this goal, added before the first model turn.
@@ -186,16 +195,7 @@ class ToolLoop:
             except asyncio.TimeoutError:
                 return AgentResult(status="failed", summary="I stopped because the request took too long.")
             except Exception as exc:
-                self.audit("loop_llm_error", task_id=self.run_id, error=type(exc).__name__, detail=str(exc)[:200])
-                if self.completed_actions:
-                    # Something already happened: never report a done action as a failure.
-                    return AgentResult(status="done", summary=". ".join(a.rstrip(".") for a in self.completed_actions)
-                                       + ". (I couldn't finish summarising: the planning model didn't answer.)")
-                if "rate-limited" in str(exc):
-                    return AgentResult(status="failed", summary="The planning model is rate-limited right now; "
-                                                                "try again in a minute.")
-                return AgentResult(status="failed",
-                                   summary=f"I couldn't reach the planning model ({type(exc).__name__}).")
+                return self._model_failed(exc)
             self.tokens += int(turn.get("tokens") or 0)
             self.messages.append(turn.get("message") or {"role": "assistant", "content": turn.get("content") or ""})
             calls = turn.get("tool_calls") or []
@@ -217,6 +217,55 @@ class ToolLoop:
                 self.audit("loop_done", task_id=self.run_id, iterations=self.iterations, tokens=self.tokens)
                 return AgentResult(status="done", summary=answer)
             self._queue = list(calls)
+
+    def _more_tools_spec(self) -> ToolSpec:
+        areas = sorted(self.deferred)
+        listing = "; ".join(f"{a}: {self.deferred[a][0]}" for a in areas)
+        return ToolSpec("more_tools", f"Add another area's tools to this run. Areas: {listing}",
+                        {"type": "object", "properties": {"area": {"type": "string", "enum": areas}},
+                         "required": ["area"]}, "read", RiskTier.READ, self._load_area, progress="")
+
+    async def _load_area(self, args: dict, ctx: dict) -> AgentResult:
+        area = str(args.get("area") or "").strip()
+        if area not in self.deferred:
+            return AgentResult(status="failed", summary=f"No area called {area!r}. Areas: {', '.join(sorted(self.deferred))}")
+        _, specs = self.deferred.pop(area)
+        added = []
+        for spec in specs:
+            if spec.name not in self.tools:
+                self.tools[spec.name] = spec
+                added.append(spec.name)
+        if self.deferred:
+            self.tools["more_tools"] = self._more_tools_spec()
+        else:
+            self.tools.pop("more_tools", None)
+        self.audit("loop_tools_added", task_id=self.run_id, area=area, tools=added)
+        return AgentResult(status="done", summary=f"Added the {area} tools: {', '.join(added)}", data={"tools": added})
+
+    def _model_failed(self, exc: BaseException) -> AgentResult:
+        """The planning model didn't answer. Say why from the evidence (never a guess), and what was
+        already done, so nothing finished is reported as failed and nothing half-done is lost."""
+        from core.agents import diagnostics as dg
+        diags = list(getattr(exc, "diagnoses", []) or [])
+        cause = str(exc) if diags else (
+            f"Undiagnosed: the planning call failed with {type(exc).__name__}"
+            + (f" ({dg.mask(str(exc))[:120]})" if str(exc) else "") + ".")
+        self.audit("loop_llm_error", task_id=self.run_id, error=type(exc).__name__, detail=cause[:400],
+                   diagnoses=[d.to_dict() for d in diags][:4])
+        done = [a.rstrip(".") for a in self.completed_actions]
+        prepared = [d.rstrip(".") for d in self.drafted if d.rstrip(".") not in done]
+        dg.record(dg.Diagnosis(kind="run_failed", provider="supervisor", message=cause[:400],
+                               context={"task_id": self.run_id, "goal": self.goal[:200], "done": done,
+                                        "prepared": prepared, "cause_kinds": sorted({d.kind for d in diags})}))
+        if done:
+            # Something already happened: never report a done action as a failure.
+            return AgentResult(status="done", summary=". ".join(done) + f". (I couldn't finish the rest: {cause})")
+        text = f"I couldn't finish that. {cause}"
+        if prepared:
+            text += " Ready but not done: " + "; ".join(p[:160] for p in prepared[:2]) + \
+                    ". Say 'continue' and I'll pick it up from there."
+        return AgentResult(status="failed", summary=text, data={"diagnoses": [d.to_dict() for d in diags],
+                                                                 "prepared": prepared})
 
     async def _dispatch(self, call: dict) -> Optional[AgentResult]:
         """Run one model-requested call. Returns a result only when the run must stop
@@ -403,6 +452,8 @@ class ToolLoop:
             self.last_summary = outcome.summary
             if spec.category == "action":
                 self.completed_actions.append(outcome.summary)
+            elif spec.category == "draft":
+                self.drafted.append(outcome.summary)
         self.audit("tool", task_id=self.run_id, tool=spec.name, status=outcome.status, summary=outcome.summary,
                    args=(call.get("arguments") or "")[:300])
 

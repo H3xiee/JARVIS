@@ -1280,6 +1280,7 @@ def split_steps(goal: str) -> List[str]:
 # Agent
 # ═══════════════════════════════════════════════════════════════
 class SystemOpsAgent(BaseAgent):
+    area_summary = "this computer: apps, volume, brightness, Wi-Fi, disk, processes, screenshots, clipboard, Recycle Bin"
     name = "system_ops"
     description = ("this computer: disk/memory/CPU/process info explained in plain words, delete to Recycle Bin and "
                    "undo, empty the bin, clean temp files, open/close/switch apps, volume, brightness, Wi-Fi, "

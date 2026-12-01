@@ -116,6 +116,31 @@ def select_nvidia_model(
 
 
 
+def _live_self_knowledge() -> str:
+    """What JARVIS can do and how its parts are doing, generated from the running system (replaces
+    guessing from the fixed persona text). Never raises."""
+    try:
+        from core.agents.capabilities import prompt_block
+        return prompt_block()
+    except Exception as exc:
+        return (f"\n\n[LIVE SELF-KNOWLEDGE]: unavailable ({type(exc).__name__}). If asked about your abilities or "
+                f"status, say you can't check right now; never claim everything is working.")
+
+
+def _record_provider_failure(resp, provider: str, model=None) -> str:
+    """Keep what the provider actually said (status, error body, limit numbers, request id) in the
+    shared diagnostics log, and return the evidence-based cause. Never logs keys or prompts."""
+    try:
+        try:
+            resp.read()  # streaming responses: load the (small) error body
+        except Exception:
+            pass
+        from core.agents import diagnostics as dg
+        return dg.record(dg.from_response(resp, provider, str(model or ""))).cause()
+    except Exception as exc:
+        return f"undiagnosed ({type(exc).__name__})"
+
+
 JARVIS_ADVISOR_PROMPT = """You are J.A.R.V.I.S. (Just A Rather Very Intelligent System) — the sophisticated, razor-sharp, dryly witty, and supremely capable tactical AI executive assistant.
 
 CRITICAL IDENTITY & CREATOR PROVENANCE:
@@ -1013,7 +1038,8 @@ class JarvisVoice:
                 with self.client.stream("POST", NVIDIA_URL, headers=headers, json=payload, timeout=nv_timeout) as r:
                     if r.status_code == 429:
                         self.nvidia_rate_limited = True
-                        print(f"[jarvis_voice] NVIDIA NIM API rate-limited (429). Switching to fallback.")
+                        _diag = _record_provider_failure(r, "nvidia", payload.get('model'))
+                        print(f"[jarvis_voice] nvidia chat model refused the request (HTTP 429): {_diag}")
                         return "", True
                     if r.status_code != 200:
                         err_body = r.read().decode('utf-8', errors='ignore')[:300]
@@ -1091,7 +1117,8 @@ class JarvisVoice:
             with self.client.stream("POST", url, params={"key": self.gemini_key}, headers=headers, json=payload, timeout=gemini_timeout) as r:
                 if r.status_code == 429:
                     self.gemini_rate_limited = True
-                    print(f"[jarvis_voice] Gemini API rate-limited (429). Switching to fallback.")
+                    _diag = _record_provider_failure(r, "gemini", None)
+                    print(f"[jarvis_voice] gemini chat model refused the request (HTTP 429): {_diag}")
                     return "", True
                 if r.status_code != 200:
                     err_body = r.read().decode('utf-8', errors='ignore')[:300]
@@ -1162,7 +1189,8 @@ class JarvisVoice:
                 with self.client.stream("POST", "https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=groq_timeout) as r:
                     if r.status_code == 429:
                         self.groq_rate_limited = True
-                        print(f"[jarvis_voice] Groq API rate-limited (429). Switching to fallback.")
+                        _diag = _record_provider_failure(r, "groq", payload.get('model'))
+                        print(f"[jarvis_voice] groq chat model refused the request (HTTP 429): {_diag}")
                         return "", True
                     if r.status_code != 200:
                         err_body = r.read().decode('utf-8', errors='ignore')[:300]
@@ -1237,7 +1265,8 @@ class JarvisVoice:
             with self.client.stream("POST", "https://api.anthropic.com/v1/messages", headers=headers, json=payload, timeout=cl_timeout) as r:
                 if r.status_code == 429:
                     self.anthropic_rate_limited = True
-                    print(f"[jarvis_voice] Anthropic Claude API rate-limited (429). Switching to fallback.")
+                    _diag = _record_provider_failure(r, "anthropic", payload.get('model'))
+                    print(f"[jarvis_voice] anthropic chat model refused the request (HTTP 429): {_diag}")
                     return "", True
                 if r.status_code != 200:
                     err_body = r.read().decode('utf-8', errors='ignore')[:300]
@@ -2061,7 +2090,7 @@ class JarvisVoice:
             advisor_base = self.advisor_prompt
             if sal != "Sir":
                 advisor_base = re.sub(r'\bSir\b', sal, advisor_base)
-            system = advisor_base + active_target_note + "\n\n" + mem_summary + sal_protocol
+            system = advisor_base + active_target_note + "\n\n" + mem_summary + sal_protocol + _live_self_knowledge()
             if live_search_intel:
                 system += live_search_intel + "\n\n[PRIORITY OVERRIDE]: IGNORE any prior hallucinated conversation history regarding this target. You MUST base your response 100% on the fresh real-world live web search results above."
             if recent_history:
@@ -2429,6 +2458,10 @@ Output only the raw target string. No markdown, no quotes, no explanation."""
 
     def _process_final_text(self, raw_text: str) -> tuple[str, dict]:
         cleaned = self._clean_reasoning(raw_text)
+        # Directives the model only quoted or wrote as a template ("via `[CMD: <bash command>]`") are
+        # shown as text and never executed (core/directive_guard.py).
+        from core.directive_guard import defuse
+        cleaned = defuse(cleaned)
         tactical = {}
 
         # Detect autonomous [CMD: <command>] safely handling quotes and brackets
@@ -2588,6 +2621,10 @@ def phrase_agent_line(fact: str, context: Optional[dict] = None) -> str:
             f"Haven't forgotten you, {sal}. Still {activity}.",
             f"Still at it, {sal}. Thorough takes a moment.",
         ])
+
+    if ctx.get("verbatim") and body:
+        # Reports JARVIS gives about itself (abilities, status, a failure's cause) are said as written.
+        return f"{body}."
 
     if kind == "confirmation":
         # The question itself must survive verbatim -- it may contain a command.

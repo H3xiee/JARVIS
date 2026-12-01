@@ -7995,6 +7995,9 @@ function addStatusLine(text) {
 /* UNBOXED Response & User Message Rendering */
 function appendCopyButton(el) {
   if (!el || el.querySelector('.msg-actions')) return;
+  // Only a message with words in it gets a Copy button (an empty bubble would show a lone "Copy").
+  const words = (el.dataset.rawText || el.textContent || '').trim();
+  if (!words) return;
   const actions = document.createElement('div');
   actions.className = 'msg-actions';
   actions.innerHTML = `
@@ -8138,6 +8141,7 @@ function showCopyFailure(btn) {
 function addAnswer(text) {
   clearStatusLines();
   const clean = cleanSpeakerPrefix(text);
+  if (!clean || !String(clean).trim()) return null;
   const el = document.createElement('div');
   el.className = 'msg-answer';
   el.dataset.rawText = clean;
@@ -8149,7 +8153,7 @@ function addAnswer(text) {
 }
 
 function streamTextToThread(text, onComplete) {
-  if (!text) return;
+  if (!text || !String(text).trim()) return;
   clearStatusLines();
   text = cleanSpeakerPrefix(text);
   showThinking(false);
@@ -8289,6 +8293,15 @@ function startStreamingAnswer(turnId) {
     if (elemTurn === tId) {
       return currentStreamingElem;
     }
+    // The bubble opened for the operator's message is still empty (only "thinking"): the answer
+    // arriving under a new turn (e.g. an agent's reply) fills that bubble instead of opening a
+    // second one, so one request shows one reply.
+    if (currentStreamingElem.isConnected && !(streamingBuffer || '').trim()) {
+      currentStreamingElem.dataset.turnId = String(tId);
+      revealedCharCount = 0;
+      startSpeechPacingLoop(tId);
+      return currentStreamingElem;
+    }
     // Element exists from a previous turn; finalize it cleanly before creating a new one
     finalizeStreamingAnswer(null, elemTurn);
   }
@@ -8359,6 +8372,16 @@ function finalizeStreamingAnswer(finalText, turnId) {
     }
     const raw = finalText || streamingBuffer;
     const text = cleanSpeakerPrefix(raw);
+    if (!text || !String(text).trim()) {
+      // Nothing was said in this bubble (the reply came elsewhere, or not at all): remove it
+      // rather than leave an empty bubble with a lone Copy button.
+      currentStreamingElem.remove();
+      currentStreamingElem = null;
+      streamingBuffer = "";
+      revealedCharCount = 0;
+      setHudState('idle');
+      return;
+    }
     currentStreamingElem.dataset.rawText = text;
     currentStreamingElem.innerHTML = renderMarkdown(text);
     currentStreamingElem.classList.remove('streaming');

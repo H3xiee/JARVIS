@@ -38,7 +38,30 @@ _STOP = {"the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "about", 
          "please", "can", "could", "would", "look", "up", "find"}
 
 
+# Questions about JARVIS itself. Answered from live state (core.agents.capabilities) without the
+# planning model, so "why did that fail?" still works when the planning model is the thing that failed.
+_SELF_REPORT = [
+    ("capabilities", re.compile(
+        r"\b(?:what (?:can|could) you (?:do|help)|what are you (?:able|capable)|what (?:else )?can you do|"
+        r"what are your (?:capabilities|abilities|skills|features|tools|powers)|"
+        r"what (?:tools|features|abilities|capabilities|skills) do you have|"
+        r"(?:list|show|tell me) (?:me )?(?:all )?(?:of )?your (?:capabilities|abilities|tools|features|skills)|"
+        r"how can you help)\b", re.I)),
+    ("failure", re.compile(
+        r"\b(?:why did (?:that|it|this|you|the \w+(?: \w+)?) (?:fail|not work|break|stop)|what went wrong|"
+        r"why (?:couldn'?t|could not|didn'?t|did not|can'?t|cannot) you|"
+        r"what(?:'s| is| was) (?:the |that )?(?:actual |real )?(?:problem|issue|error|failure|cause)|"
+        r"why (?:the|that|this) (?:failure|error)|(?:problem|issue|wrong) (?:with|in) the planning model|"
+        r"why (?:is|was) (?:it|that|the planning model) (?:rate.?limited|failing|down))\b", re.I)),
+    ("health", re.compile(
+        r"\b(?:system status|status report|health ?check|are you (?:ok|okay|working|healthy|online|alright)|"
+        r"is everything (?:ok|okay|working|fine|nominal|alright)|run (?:a )?diagnostics?|"
+        r"what(?:'s| is) (?:down|broken|not working)|are all (?:your )?systems)\b", re.I)),
+]
+
+
 class AssistantAgent(BaseAgent):
+    area_summary = "web search, reading web pages, and JARVIS's memory"
     name = "assistant"
     description = ("general knowledge: search the WEB for news, facts, people and websites (not the operator's own files), "
                    "and recall what JARVIS remembers from earlier conversations (the operator's rules, habits, notes)")
@@ -51,6 +74,27 @@ class AssistantAgent(BaseAgent):
     route_strong_keywords = ("search the web", "search online", "web search", "google search", "google for",
                              "on the internet", "do you remember", "did i tell you", "what did i say")
     route_strong_overrides = ("local_research", "system_ops")
+
+    @staticmethod
+    def self_report_kind(text: str) -> Optional[str]:
+        """'capabilities' | 'failure' | 'health' when the operator is asking about JARVIS itself."""
+        for kind, rx in _SELF_REPORT:
+            if rx.search(text or ""):
+                return kind
+        return None
+
+    async def self_report(self, kind: str) -> AgentResult:
+        from core.agents import capabilities as cap
+        if kind == "capabilities":
+            checks = await asyncio.to_thread(cap.health)
+            text = await asyncio.to_thread(cap.describe, None, checks)
+            return AgentResult(status="done", summary=text, data={"checks": checks, "self_report": kind})
+        if kind == "health":
+            checks = await asyncio.to_thread(cap.health)
+            return AgentResult(status="done", summary=cap.health_report(checks),
+                               data={"checks": checks, "self_report": kind})
+        found = await asyncio.to_thread(cap.explain_failure)
+        return AgentResult(status="done", summary=found["text"], data={**found, "self_report": kind})
 
     # ── Providers (overridable / mockable) ─────────────────────
     def _live_search(self, query: str) -> Tuple[str, List[Dict[str, Any]]]:
@@ -163,6 +207,21 @@ class AssistantAgent(BaseAgent):
                                                        "max_chars": {"type": "integer", "description": "Default 6000"}},
                       "required": ["url"]},
                      "read", R, self.fetch_page, untrusted_output=True, progress="Reading the page"),
+            ToolSpec("what_can_you_do",
+                     "JARVIS's own abilities right now, from the running system (each area's real tools and whether "
+                     "it is available). Use when the operator asks what you can do.",
+                     {"type": "object", "properties": {"detail": {"type": "boolean",
+                                                                  "description": "list every tool name"}}},
+                     "read", R, self._tool_capabilities, progress="Checking what I can do"),
+            ToolSpec("system_health",
+                     "Check each of JARVIS's parts now (planning model, Google account, local model, memory) and "
+                     "the most recent failure. Use when asked whether things are working.",
+                     {"type": "object", "properties": {}}, "read", R, self._tool_health, progress="Running checks"),
+            ToolSpec("explain_failure",
+                     "The last request that failed and the recorded evidence of why (provider error, limits, what "
+                     "was already done). Use when asked why something failed. Never guess a cause.",
+                     {"type": "object", "properties": {}}, "read", R, self._tool_failure, untrusted_output=True,
+                     progress="Looking at what went wrong"),
             ToolSpec("memory_forget",
                      "Permanently forget everything JARVIS remembers about a person, project or thing the operator "
                      "names: memories, their history, conversation lines and search indexes. Only when the operator "
@@ -179,9 +238,23 @@ class AssistantAgent(BaseAgent):
                      "read", R, self.memory_recall, untrusted_output=True, progress="Checking my memory"),
         ]
 
+    async def _tool_capabilities(self, args: dict, ctx: dict) -> AgentResult:
+        from core.agents import capabilities as cap
+        checks = await asyncio.to_thread(cap.health)
+        return AgentResult(status="done", summary=cap.describe(None, checks, detail=bool(args.get("detail"))))
+
+    async def _tool_health(self, args: dict, ctx: dict) -> AgentResult:
+        return await self.self_report("health")
+
+    async def _tool_failure(self, args: dict, ctx: dict) -> AgentResult:
+        return await self.self_report("failure")
+
     # ── Fallback entry point (no planning model) ───────────────
     async def run(self, goal: str, context: dict) -> AgentResult:
         text = (goal or "").strip()
+        kind = self.self_report_kind(text)
+        if kind:
+            return await self.self_report(kind)
         if _MEMORY_RE.search(text):
             return await self.memory_recall({"query": text}, {})
         query = re.sub(r"^\s*(?:please\s+)?(?:(?:can|could)\s+you\s+)?(?:google|search\s+(?:the\s+)?(?:web|internet|online)|"

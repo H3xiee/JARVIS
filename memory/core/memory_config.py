@@ -12,9 +12,18 @@ DEFAULT_DB = DEFAULT_DIR / "jarvis_memory.db"
 
 
 def db_path() -> Path:
-    """JARVIS_MEMORY_DB overrides the location (tests point it at a temp folder)."""
+    """JARVIS_MEMORY_DB overrides the location (tests point it at a temp folder).
+
+    Inside a test process the real database is never used, even by a background thread that
+    runs after a test restored the environment: it gets a throwaway database instead."""
     env = os.environ.get("JARVIS_MEMORY_DB")
-    return Path(env) if env else DEFAULT_DB
+    if env:
+        return Path(env)
+    import sys
+    if "pytest" in sys.modules:
+        import tempfile
+        return Path(tempfile.gettempdir()) / "jarvis-test-fallback" / "memory.db"
+    return DEFAULT_DB
 
 
 def is_default_db(path) -> bool:

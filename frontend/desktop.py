@@ -349,6 +349,8 @@ class _StreamingPrefixFilter:
         self.cmd_in_double = False
         self.action_buffer = ""
         self.capturing_action = False
+        self.in_code = False        # inside `inline code` or a ``` block: directives there are quoted, not run
+        self.cmd_quoted = False
         # Token batching buffer: flush every ~20-25 chars or ~40ms, or on newline/flush
         self.emit_buffer = ""
         self.last_flush_time = 0.0
@@ -403,6 +405,14 @@ class _StreamingPrefixFilter:
     )
 
     def _dispatch_directive(self, buf: str):
+        # A directive the model only quoted (`[CMD: ...]`) or wrote as a template ([CMD: <bash command>])
+        # is shown as text and never executed: running "<bash command>" in a shell is never intended.
+        from core.directive_guard import defuse_one, is_placeholder
+        body_m = re.match(r'\[\s*[A-Za-z_]+(?::|\s)\s*(.*)\]\s*$', buf, re.DOTALL)
+        if self.cmd_quoted or (body_m and is_placeholder(body_m.group(1))):
+            self.cmd_quoted = False
+            self._emit_chunk(defuse_one(buf), force=True)
+            return
         # Force flush any buffered spoken words preceding this directive
         self._emit_chunk("", force=True)
         if self.on_directive:
@@ -501,15 +511,19 @@ class _StreamingPrefixFilter:
         # Filter out tactical [CMD:...], [NAV:...], [LAYER:...], etc. and *stage directions* on the fly
         for ch in text:
             if not self.capturing_cmd and not self.capturing_action:
-                if ch == '[':
+                if ch == '`':
+                    self.in_code = not self.in_code  # ``` toggles three times: same net effect
+                    self._emit_chunk(ch)
+                elif ch == '[':
                     self.capturing_cmd = True
+                    self.cmd_quoted = self.in_code
                     self.cmd_buffer = '['
                     self.directive_checked = False
                     self.is_valid_directive = False
                     self.is_cmd_directive = False
                     self.cmd_in_single = False
                     self.cmd_in_double = False
-                elif ch == '*':
+                elif ch == '*' and not self.in_code:
                     self.capturing_action = True
                     self.action_buffer = '*'
                 else:

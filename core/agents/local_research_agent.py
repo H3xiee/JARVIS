@@ -476,6 +476,7 @@ def filters_from_args(args: dict) -> dict:
 
 
 class LocalResearchAgent(BaseAgent):
+    area_summary = "the operator's own files: find, read, summarise, open, save, move, copy, tidy"
     name = "local_research"
     description = ("the operator's OWN files on this PC (local disks plus OneDrive/Dropbox/Google Drive folders): find "
                    "by name, content or meaning, filter by type/date/size/folder, read, summarise, open or reveal them. "

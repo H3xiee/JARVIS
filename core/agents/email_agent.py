@@ -180,6 +180,8 @@ def _tool_errors(fn):
 
 
 class EmailAgent(BaseAgent):
+    area_summary = "Gmail: read, search, draft, reply, forward, send, labels, attachments, follow-ups"
+    loop_companions = ("local_research.search_files", "local_research.recent_files")  # finding files to attach
     name = "email"
     description = ("Gmail: check mail and messages from someone ('anything new from Pepper?'), triage/summarise mail, write new emails to people by name (with cc/bcc and file "
                    "attachments), reply, forward, edit a pending draft by voice, archive/label/mark read/unsubscribe, "

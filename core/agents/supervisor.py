@@ -70,7 +70,10 @@ _FALLBACK_DESCRIPTIONS = {
 # Shared infrastructure (state dir, audit log, LLM)
 # ═══════════════════════════════════════════════════════════════
 def _running_under_pytest() -> bool:
-    return "PYTEST_CURRENT_TEST" in os.environ
+    """True anywhere inside a test process, including background threads that outlive a test
+    (PYTEST_CURRENT_TEST is unset between tests, and a late write must still not reach real files)."""
+    import sys
+    return "PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules
 
 
 def agent_state_dir() -> Optional[Path]:
@@ -143,7 +146,20 @@ def write_audit(event: str, **fields: Any) -> dict:
 
 
 class LLMUnavailable(Exception):
-    pass
+    """No model answered. ``diagnoses`` holds what each attempt actually got back
+    (core.agents.diagnostics.Diagnosis); str(exc) is the evidence-based explanation."""
+
+    def __init__(self, message: str = "", diagnoses=None):
+        self.diagnoses = list(diagnoses or [])
+        if self.diagnoses and not message:
+            from core.agents import diagnostics
+            message = diagnostics.explain(self.diagnoses)
+        super().__init__(message or "no model answered (undiagnosed)")
+
+    @property
+    def kind(self) -> str:
+        from core.agents import diagnostics
+        return diagnostics.summary_kind(self.diagnoses)
 
 
 _GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -174,12 +190,17 @@ async def llm_chat(system: str, user: str, *, json_mode: bool = False, max_token
     or failing, falls back to the local Ollama model (no key). Raises LLMUnavailable
     when neither answers. Never logs prompts, keys or responses.
     """
+    from core.agents import diagnostics as dg
     if not llm_enabled():
-        raise LLMUnavailable("LLM disabled")
+        raise LLMUnavailable(diagnoses=[dg.Diagnosis(kind="disabled")])
     import httpx
 
-    errors = []
+    diags = []
     key = _config("GROQ_API_KEY")
+    if not key:
+        diags.append(dg.Diagnosis(kind="no_key"))
+    elif time.monotonic() < _llm_cooldown_until["groq"]:
+        diags.append(dg.cooldown_diagnosis(_config("groq_model") or "groq"))
     if key and time.monotonic() >= _llm_cooldown_until["groq"]:
         models = [m for m in [_config("groq_model")] + _GROQ_FALLBACK_MODELS if m]
         seen = set()
@@ -199,20 +220,24 @@ async def llm_chat(system: str, user: str, *, json_mode: bool = False, max_token
                 try:
                     resp = await http.post(_GROQ_URL, headers={"Authorization": f"Bearer {key}"}, json=body)
                 except (httpx.HTTPError, OSError) as exc:
-                    errors.append(type(exc).__name__)
-                    break
-                if resp.status_code == 429:
-                    _llm_cooldown_until["groq"] = time.monotonic() + 60
-                    errors.append("groq rate-limited")
+                    diags.append(dg.record(dg.from_exception(exc, "groq", model)))
                     break
                 if resp.status_code >= 400:
-                    errors.append(f"groq {resp.status_code}")
-                    continue  # model retired / not found -> try the next one
+                    d = dg.record(dg.from_response(resp, "groq", model, _est_tokens(body)))
+                    diags.append(d)
+                    if d.kind == "rate_limit":
+                        wait = d.retry_after_s if d.retry_after_s is not None else 60.0
+                        _llm_cooldown_until["groq"] = time.monotonic() + min(60.0, max(1.0, wait))
+                        break
+                    if d.kind == "auth":
+                        break
+                    continue  # model retired / not found / odd error -> try the next one
                 content = (resp.json().get("choices") or [{}])[0].get("message", {}).get("content") or ""
                 content = _strip_think(content)
                 if content:
+                    dg.record_ok("groq", model)
                     return content
-                errors.append("groq empty")
+                diags.append(dg.record(dg.Diagnosis(kind="empty_reply", model=model)))
     if allow_local:
         try:
             base = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
@@ -228,8 +253,8 @@ async def llm_chat(system: str, user: str, *, json_mode: bool = False, max_token
                 if content:
                     return content
         except Exception as exc:
-            errors.append(f"ollama {type(exc).__name__}")
-    raise LLMUnavailable("; ".join(errors) or "no LLM configured")
+            diags.append(dg.from_exception(exc, "ollama", os.environ.get("JARVIS_AGENT_LOCAL_MODEL", "qwen2.5:3b")))
+    raise LLMUnavailable(diagnoses=diags or [dg.Diagnosis(kind="undiagnosed")])
 
 
 async def llm_chat_tools(messages: List[dict], tools: List[dict], *, max_tokens: int = 900,
@@ -241,21 +266,24 @@ async def llm_chat_tools(messages: List[dict], tools: List[dict], *, max_tokens:
     "message": <assistant message to append to the history>}``. ``arguments`` is
     the raw JSON string the model produced. Raises LLMUnavailable.
     """
+    from core.agents import diagnostics as dg
     if not llm_enabled():
-        raise LLMUnavailable("LLM disabled")
+        raise LLMUnavailable(diagnoses=[dg.Diagnosis(kind="disabled")])
     key = _config("GROQ_API_KEY")
     if not key:
-        raise LLMUnavailable("no Groq key configured")
+        raise LLMUnavailable(diagnoses=[dg.Diagnosis(kind="no_key")])
     import httpx
 
-    errors = []
+    diags = []
     # Each Groq model has its own per-minute limit, so a rate-limited model is
-    # skipped (until its cooldown ends) and the next one is tried.
+    # skipped (until its cooldown ends) and the next one is tried. A skip is
+    # reported as a cooldown citing the original refusal, not as a new one.
     now = time.monotonic()
-    models = [m for m in dict.fromkeys(m for m in [_config("groq_model")] + _GROQ_FALLBACK_MODELS if m)
-              if now >= _tool_model_cooldown.get(m, 0.0)]
+    all_models = list(dict.fromkeys(m for m in [_config("groq_model")] + _GROQ_FALLBACK_MODELS if m))
+    models = [m for m in all_models if now >= _tool_model_cooldown.get(m, 0.0)]
+    diags += [dg.cooldown_diagnosis(m) for m in all_models if m not in models]
     if not models:
-        raise LLMUnavailable("groq rate-limited")
+        raise LLMUnavailable(diagnoses=diags)
     async with httpx.AsyncClient(timeout=timeout) as http:
         waited = False
         queue = list(models)
@@ -268,26 +296,42 @@ async def llm_chat_tools(messages: List[dict], tools: List[dict], *, max_tokens:
                 body["tool_choice"] = "auto"
             if "gpt-oss" in model:
                 body["reasoning_effort"] = "low"
+            fit = _quota_check(model, _est_tokens(body))
+            if fit is not None:
+                if isinstance(fit, float):
+                    if not waited:  # the provider's window resets in a few seconds: wait for it
+                        waited = True
+                        await asyncio.sleep(fit)
+                        _quota.pop(model, None)
+                        queue.insert(0, model)
+                        continue
+                else:
+                    diags.append(dg.record(fit))
+                    continue  # won't fit on this model right now: try the next one
             try:
                 resp = await http.post(_GROQ_URL, headers={"Authorization": f"Bearer {key}"}, json=body)
             except (httpx.HTTPError, OSError) as exc:
-                errors.append(type(exc).__name__)
+                diags.append(dg.record(dg.from_exception(exc, "groq", model)))
                 break
-            if resp.status_code == 429:
-                # Per-minute token limits are common on the free tier: a short wait
-                # usually clears it, so wait once if Groq says it's brief.
-                retry = _retry_after(resp)
-                if not waited and retry is not None and retry <= 4:
-                    waited = True
-                    await asyncio.sleep(retry + 0.25)
-                    queue.insert(0, model)
-                    continue
-                _tool_model_cooldown[model] = time.monotonic() + min(60.0, retry if retry is not None else 60.0)
-                errors.append("groq rate-limited")
-                continue  # next model: separate limit
             if resp.status_code >= 400:
-                errors.append(f"groq {resp.status_code}")
-                continue  # model retired, or doesn't support tools -> next one
+                d = dg.record(dg.from_response(resp, "groq", model, _est_tokens(body)))
+                diags.append(d)
+                if d.kind == "rate_limit":
+                    # Per-minute limits are common on the free tier: a short wait
+                    # usually clears it, so wait once if the provider says it's brief.
+                    retry = d.retry_after_s
+                    if not waited and retry is not None and retry <= 4:
+                        waited = True
+                        await asyncio.sleep(retry + 0.25)
+                        queue.insert(0, model)
+                        continue
+                    _tool_model_cooldown[model] = time.monotonic() + min(60.0, retry if retry is not None else 60.0)
+                    continue  # next model: separate limit
+                if d.kind == "auth":
+                    break     # same key for every model
+                continue      # model retired, too large for it, no tool support... -> next one
+            _note_quota(model, resp)
+            dg.record_ok("groq", model)
             data = resp.json()
             msg = (data.get("choices") or [{}])[0].get("message") or {}
             calls = []
@@ -303,7 +347,61 @@ async def llm_chat_tools(messages: List[dict], tools: List[dict], *, max_tokens:
                                            for c in calls]
             return {"content": _strip_think(msg.get("content") or ""), "tool_calls": calls,
                     "tokens": int((data.get("usage") or {}).get("total_tokens") or 0), "message": assistant}
-    raise LLMUnavailable("; ".join(errors) or "groq unavailable")
+    raise LLMUnavailable(diagnoses=diags or [dg.Diagnosis(kind="undiagnosed")])
+
+
+def _est_tokens(body: Any) -> int:
+    """Rough size of a request in tokens (about 4 characters each), for diagnosis and quota checks."""
+    try:
+        return len(json.dumps(body, default=str)) // 4
+    except Exception:
+        return 0
+
+
+_quota: Dict[str, Dict[str, Any]] = {}  # model -> remaining tokens / requests and when they reset
+
+
+QUOTA_WAIT_MAX_S = 6.0
+
+
+def _quota_check(model: str, est_tokens: int):
+    """Before sending: will this request fit what the provider said is left? None = send it;
+    a float = wait that many seconds first (short reset); a Diagnosis = don't send to this model."""
+    from core.agents import diagnostics as dg
+    q = _quota.get(model)
+    if not q or not est_tokens:
+        return None
+    now = time.monotonic()
+    limit = q.get("limit_tokens")
+    if limit and est_tokens > limit:
+        return dg.Diagnosis(kind="too_large", model=model, request_tokens_est=est_tokens, limit=limit, limit_type="TPM",
+                            message=f"this request is about {est_tokens:,} tokens, more than the model's "
+                                    f"{limit:,} tokens-per-minute limit")
+    left = q.get("remaining_tokens")
+    reset_at = q.get("reset_tokens_at") or now
+    if left is None or est_tokens <= left or now >= reset_at:
+        return None
+    wait = reset_at - now
+    if wait <= QUOTA_WAIT_MAX_S:
+        return float(wait) + 0.2
+    return dg.Diagnosis(kind="quota_low", model=model, request_tokens_est=est_tokens, remaining_tokens=left,
+                        reset_tokens_s=wait, limit=limit, limit_type="TPM")
+
+
+def _note_quota(model: str, resp) -> None:
+    """Remember what the provider says is left (x-ratelimit-* headers), for planning the next call."""
+    from core.agents import diagnostics as dg
+    try:
+        h = {k.lower(): v for k, v in dict(resp.headers).items()}
+        if "x-ratelimit-remaining-tokens" not in h:
+            return
+        _quota[model] = {"remaining_tokens": dg._int(h.get("x-ratelimit-remaining-tokens")),
+                         "remaining_requests": dg._int(h.get("x-ratelimit-remaining-requests")),
+                         "limit_tokens": dg._int(h.get("x-ratelimit-limit-tokens")),
+                         "reset_tokens_at": time.monotonic() + (dg.parse_duration(h.get("x-ratelimit-reset-tokens")) or 60.0),
+                         "reset_requests_at": time.monotonic() + (dg.parse_duration(h.get("x-ratelimit-reset-requests")) or 60.0)}
+    except Exception:
+        pass
 
 
 def _retry_after(resp) -> Optional[float]:
@@ -451,6 +549,50 @@ class JarvisSupervisor:
             pass
 
     # ── Routing ────────────────────────────────────────────────
+    _CONTINUE = re.compile(r"^\s*(?:ok(?:ay)?[,.]?\s+)?(?:continue|carry on|go on|go ahead|do it|send it|try again|"
+                           r"retry|yes|yeah|resume|finish it|the (?:one|email|mail|thing) i (?:told|asked) you)\b", re.I)
+
+    RESUME_WINDOW_S = 900.0
+
+    def _resumable_goal(self, text: str) -> Optional[str]:
+        """The goal to resume when the operator says continue / try again / send it soon after a run
+        stopped because the planning model failed. None otherwise."""
+        r = getattr(self, "_resumable", None)
+        if not r or not self._CONTINUE.search(text or "") or time.time() - r["at"] > self.RESUME_WINDOW_S:
+            return None
+        self._resumable = None
+        # Only the operator's own words go into the resumed goal (it is trusted context). What was
+        # prepared (e.g. a draft) is found again by the tools themselves, never copied in here.
+        note = " Something was already prepared; check before redoing it." if r.get("prepared") else ""
+        return f"{r['goal']}\n(Resuming: the previous attempt stopped before finishing.{note} The operator now says: {text})"
+
+    def _loop_areas(self, text: str, context: Optional[dict] = None) -> Optional[set]:
+        """Which agents' tools go into this run's first model call. None = all of them.
+
+        The keyword router picks the areas a request is about; agents may name companion areas they
+        usually need (email attachments come from files). "Continue / send it / try again" reuses the
+        previous run's areas. Anything else can still be loaded mid-run with more_tools."""
+        if os.environ.get("JARVIS_LOOP_ALL_TOOLS", "").strip() in ("1", "true", "yes"):
+            return None
+        picked = [n for n in self._route(text, context) if self._is_tool_agent(self.registry.get(n))]
+        if not picked and self._CONTINUE.search(text or ""):
+            picked = list(getattr(self, "_last_loop_areas", []) or [])
+        areas = set(picked)
+        for n in picked:  # a companion "agent" brings its whole area; "agent.tool" just that tool
+            areas |= {c for c in (getattr(self.registry.get(n), "loop_companions", ()) or ()) if "." not in c}
+        areas.add("assistant")  # memory recall, web search: small and needed everywhere
+        return {a for a in areas if a in self.registry}
+
+    def _companion_tools(self, focus: Optional[set]) -> Dict[str, set]:
+        """Single tools the focused agents borrow from other areas: {agent: {tool names}}."""
+        out: Dict[str, set] = {}
+        for n in focus or ():
+            for c in getattr(self.registry.get(n), "loop_companions", ()) or ():
+                if "." in c:
+                    agent, tool = c.split(".", 1)
+                    out.setdefault(agent, set()).add(tool)
+        return out
+
     def _route(self, user_text: str, context: Optional[dict] = None) -> List[str]:
         """Instant keyword router (also the fallback when the LLM is slow or unavailable).
 
@@ -533,6 +675,18 @@ class JarvisSupervisor:
         control = await self._handle_control(text)
         if control is not None:
             return control
+
+        if "assistant" in self.registry:
+            kind_fn = getattr(self.registry["assistant"], "self_report_kind", None)
+            if callable(kind_fn) and kind_fn(text):
+                # About JARVIS itself: answered from live state, never through the planning model
+                # (which may be the very thing that failed).
+                return [self._spawn("assistant", text, context)]
+
+        resume = self._resumable_goal(text)
+        if resume:
+            # "continue" / "try again" right after a run stopped half-way: pick that request back up.
+            return [self._start_loop(resume, context, world_lines=await self._world_lines())]
 
         keyword_steps = self._keyword_plan(text)
         if self._loop_wanted(keyword_steps):
@@ -636,13 +790,25 @@ class JarvisSupervisor:
         """Build the catalogue for this request and run the loop in the background."""
         run_id = new_run_id()
         tools, lines = [], list(world_lines or [])
+        deferred: Dict[str, tuple] = {}
+        focus = self._loop_areas(text, context)
+        companions = self._companion_tools(focus)
         for name, cls in self.registry.items():
             if self._is_tool_agent(cls):
                 agent = cls(self.event_bus, run_id, name=name, goal=text)
+                specs = []
                 for spec in agent.tools():
                     if categories is None or spec.category in categories:
                         spec.agent = spec.agent or name
-                        tools.append(spec)
+                        specs.append(spec)
+                if focus is None or name in focus:
+                    tools += specs
+                elif specs:
+                    picked = [s for s in specs if s.name in companions.get(name, ())]
+                    tools += picked
+                    rest = [s for s in specs if s not in picked]
+                    if rest:
+                        deferred[name] = (_area_blurb(name, cls), rest)
                 ctx_fn = getattr(cls, "loop_context", None)
                 if callable(ctx_fn):
                     try:
@@ -663,7 +829,8 @@ class JarvisSupervisor:
         loop = ToolLoop(run_id=run_id, goal=text, tools=tools, llm=self._tool_llm or llm_chat_tools,
                         origin=origin, budget=self.loop_budget, context_lines=lines, event_data=event_data,
                         say=_say, audit=write_audit, pending_lookup=self._pending_for_draft,
-                        on_outcome=_record_feedback)
+                        on_outcome=_record_feedback, deferred=deferred)
+        self._last_loop_areas = sorted(focus) if focus else sorted(n for n in self.registry if n not in deferred)
         self.loops[run_id] = loop
         self._meta[run_id] = {"agent": "supervisor", "goal": text, "context": _json_safe(context), "started": time.time(),
                               "origin": origin}
@@ -712,6 +879,15 @@ class JarvisSupervisor:
         loop = self.loops.pop(run_id, None)
         write_audit("result", task_id=run_id, agent="supervisor", status=result.status, summary=result.summary)
         meta = self._meta.get(run_id) or {}
+        if result.status == "failed" and not (isinstance(result.data, dict) and "diagnoses" in result.data):
+            _record_run_failure("supervisor", run_id, goal, result.summary, getattr(loop, "tool_failures", None))
+        if result.status == "failed" and isinstance(result.data, dict) and "diagnoses" in result.data:
+            # stopped by the planning model, not by a decision: the operator can say "continue"
+            self._resumable = {"goal": goal.split("\n(Resuming:")[0], "prepared": result.data.get("prepared") or [],
+                               "at": time.time()}
+            self._last_loop_areas = getattr(self, "_last_loop_areas", [])
+        elif result.status == "done":
+            self._resumable = None
         _remember_run("supervisor", goal, result, task_id=run_id, origin=meta.get("origin", "user"),
                       tools=[c[0] for c in getattr(loop, "_called", [])],
                       failed=getattr(loop, "tool_failures", None))
@@ -864,6 +1040,8 @@ class JarvisSupervisor:
             write_audit("result", task_id=task_id, agent=agent.name, status=result.status, summary=result.summary)
             if result.status != "needs_confirmation":
                 _remember_run(agent.name, goal, result, task_id=task_id)
+            if result.status == "failed":
+                _record_run_failure(agent.name, task_id, goal, result.summary)
             self._announce(task_id, agent, goal, result, speak_done=announce)
             return result
         finally:
@@ -875,6 +1053,8 @@ class JarvisSupervisor:
 
     def _announce(self, task_id: str, agent: BaseAgent, goal: str, result: AgentResult, *, speak_done: bool = True) -> None:
         ctx = {"agent": agent.name, "goal": goal}
+        if isinstance(result.data, dict) and result.data.get("self_report"):
+            ctx["verbatim"] = True  # a report about JARVIS itself: no "Done, Sir." in front of a failure
         if result.status == "needs_confirmation":
             self._add_pending(task_id, agent, goal, result)
         elif result.status == "done":
@@ -1217,6 +1397,18 @@ class JarvisSupervisor:
         self._save_state()
 
 
+def _record_run_failure(agent: str, task_id: Optional[str], goal: str, summary: str,
+                        tool_failures: Optional[dict] = None) -> None:
+    """Keep a failed run's own words (and its failing tools) for "why did that fail?"."""
+    try:
+        from core.agents import diagnostics as dg
+        dg.record(dg.Diagnosis(kind="run_failed", provider=agent, message=dg.mask(summary)[:300],
+                               context={"task_id": task_id, "goal": str(goal or "")[:200],
+                                        "failed_tools": dict(tool_failures or {})}))
+    except Exception:
+        pass
+
+
 def _memory_for(agent: str, goal: str):
     """(operator-sourced lines, other remembered data) relevant to a goal, for a tool loop."""
     from memory.core.agent_memory import agent_memory, enabled
@@ -1270,6 +1462,13 @@ def _record_feedback(tool: str, ok: bool, note: str = "") -> None:
         Feedback.record(tool, ok, note)
     except Exception:
         pass
+
+
+def _area_blurb(name: str, cls: type) -> str:
+    """One line naming what an agent's tools are for (shown on more_tools)."""
+    text = getattr(cls, "area_summary", "") or getattr(cls, "description", "") or (cls.__doc__ or "")
+    text = re.sub(r"\s+", " ", str(text)).strip()
+    return (text.split(". ")[0][:110] or name).rstrip(".")
 
 
 def _describe(name: str, cls: type) -> str:
