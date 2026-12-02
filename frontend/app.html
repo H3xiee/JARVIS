@@ -13756,6 +13756,7 @@ let ttsPlaybackEndTime = 0;
 let jarvisPcmContext = null;
 let jarvisPcmNextStartTime = 0;
 let jarvisPcmGeneration = 0;
+let jarvisActivePcmSources = new Set();
 let activeJarvisTtsTurn = 0;
 let ttsSynthesisFinishedTurns = new Set();
 let ttsNotifiedPlaybackTurns = new Set();
@@ -13773,17 +13774,24 @@ function stopJarvisPcmStream() {
     clearTimeout(audioFallbackWatchdog);
     audioFallbackWatchdog = null;
   }
-  if (jarvisPcmContext) {
-    try { jarvisPcmContext.close(); } catch(e) {}
-    jarvisPcmContext = null;
+  // Stop active BufferSource nodes without closing AudioContext so the
+  // gesture-unlocked Web Audio context stays reusable across turns.
+  for (const src of jarvisActivePcmSources) {
+    try { src.onended = null; src.stop(0); } catch(e) {}
+    try { src.disconnect(); } catch(e) {}
   }
+  jarvisActivePcmSources.clear();
 }
 
 function ensureJarvisPcmContext() {
   if (!jarvisPcmContext || jarvisPcmContext.state === 'closed') {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) return null;
-    jarvisPcmContext = new Ctx();
+    try {
+      jarvisPcmContext = new Ctx({ sampleRate: 24000 });
+    } catch (e) {
+      jarvisPcmContext = new Ctx();
+    }
   }
   if (jarvisPcmContext.state === 'suspended') {
     jarvisPcmContext.resume().catch(() => {});
@@ -13793,9 +13801,7 @@ function ensureJarvisPcmContext() {
 
 // Auto-unlock AudioContext on any user gesture across window
 const unlockPcmAudio = () => {
-  if (jarvisPcmContext && jarvisPcmContext.state === 'suspended') {
-    jarvisPcmContext.resume().catch(() => {});
-  }
+  ensureJarvisPcmContext();
 };
 ['click', 'keydown', 'mousedown', 'pointerdown', 'touchstart', 'focus'].forEach(ev => {
   window.addEventListener(ev, unlockPcmAudio, { passive: true });
@@ -14069,29 +14075,55 @@ function enqueueJarvisPcmChunk(audioB64, sampleRate, text, turnId) {
     for (let i = 0; i < sampleCount; i++) {
       channel[i] = view.getInt16(i * 2, true) / 32768;
     }
+    return scheduleJarvisBuffer(ctx, buffer, text, turnId, generation);
+  } catch (e) {
+    console.warn('[JarvisPCM] chunk playback error:', e);
+    return false;
+  }
+}
 
+function enqueueJarvisEncodedAudio(audioB64, text, turnId) {
+  if (!audioB64) return;
+  if (turnId != null && Number(turnId) !== Number(activeJarvisTtsTurn)) return;
+  const generation = jarvisPcmGeneration;
+  const ctx = ensureJarvisPcmContext();
+  if (!ctx) return;
+  const binary = atob(audioB64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  ctx.decodeAudioData(bytes.buffer).then((buffer) => {
+    scheduleJarvisBuffer(ctx, buffer, text, turnId, generation);
+  }).catch((e) => console.warn('[JarvisAudio] could not decode speech audio:', e));
+}
+window.enqueueJarvisEncodedAudio = enqueueJarvisEncodedAudio;
+
+function scheduleJarvisBuffer(ctx, buffer, text, turnId, generation) {
+  try {
     if (text && text.trim()) {
       recentAgentTexts.push(text.trim());
       if (recentAgentTexts.length > 20) recentAgentTexts.shift();
       showSubtitles(text, 'J.A.R.V.I.S. SPEECH');
     }
 
-    // Fallback check: if Web Audio is suspended by browser autoplay policy before user clicks, play natively through Python
+    // Web Audio can be suspended by the autoplay policy until the first user gesture.
+    // Resume it and still schedule this chunk: sources queued on a suspended context
+    // start when it resumes, so the chunks stay contiguous. Do not hand chunks to the
+    // per-chunk native player: it is Linux-only (silent on Windows) and it cut the
+    // stream into 100 ms pieces, which caused dropped and overlapping words.
     if (ctx.state === 'suspended') {
       ctx.resume().catch(() => {});
-      if (window.pywebview && window.pywebview.api && window.pywebview.api.play_native_audio) {
-        window.pywebview.api.play_native_audio(audioB64, sampleRate || 24000, Number(turnId != null ? turnId : activeJarvisTtsTurn));
-      }
+      setTimeout(() => {
+        if (ctx.state === 'suspended') showSubtitles('Voice is blocked by the browser until you click anywhere in JARVIS.', 'VOICE OFFLINE');
+      }, 400);
     }
 
     const source = ctx.createBufferSource();
     source.buffer = buffer;
     source.connect(ctx.destination);
     const now = ctx.currentTime;
-    // Keep chunks ordered; pre-buffer initial chunk or underruns by 180ms to prevent stuttering
+    // Schedule contiguous chunks back-to-back with zero gap; only add lead time on initial chunk or true underrun.
     const isUnderRun = (activePlayingChunkCount === 0 || now >= jarvisPcmNextStartTime);
-    const leadTime = isUnderRun ? 0.18 : 0.02;
-    const startAt = Math.max(now + leadTime, jarvisPcmNextStartTime);
+    const startAt = isUnderRun ? (now + 0.12) : jarvisPcmNextStartTime;
     jarvisPcmNextStartTime = startAt + buffer.duration;
     ttsPlaybackEndTime = Math.max(
       ttsPlaybackEndTime,
@@ -14099,8 +14131,10 @@ function enqueueJarvisPcmChunk(audioB64, sampleRate, text, turnId) {
     );
     if (generation !== jarvisPcmGeneration) return false;
     activePlayingChunkCount++;
+    jarvisActivePcmSources.add(source);
     const chunkTurn = turnId != null ? Number(turnId) : Number(activeJarvisTtsTurn);
     source.onended = () => {
+      jarvisActivePcmSources.delete(source);
       try { source.disconnect(); } catch(e) {}
       activePlayingChunkCount = Math.max(0, activePlayingChunkCount - 1);
       checkAndNotifyPlaybackCompletion(chunkTurn);
@@ -16258,6 +16292,19 @@ window.jarvis = window.joe = {
           const tId = Number(data.turn_id);
           ttsSynthesisFinishedTurns.add(tId);
           checkAndNotifyPlaybackCompletion(tId);
+        }
+        break;
+
+      case 'jarvis_audio_file':
+        if (data && data.audio) {
+          if (typeof window.refreshThinkingWatchdog === 'function') window.refreshThinkingWatchdog();
+          if (audioFallbackWatchdog) {
+            clearTimeout(audioFallbackWatchdog);
+            audioFallbackWatchdog = null;
+          }
+          hasReceivedAudioChunk = true;
+          setHudState('speaking');
+          enqueueJarvisEncodedAudio(data.audio, data.text || '', data.turn_id);
         }
         break;
 

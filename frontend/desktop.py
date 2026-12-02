@@ -39,6 +39,10 @@ import io
 import uuid
 import html
 import secrets
+import logging
+import math
+
+logger = logging.getLogger(__name__)
 from core.input_parser import parse_brief_identifiers
 try:
     import psutil
@@ -1061,6 +1065,10 @@ class JarvisAPI:
         self._memory = SessionMemory()
         from narrative.jarvis_voice import get_jarvis_voice
         self._voice = get_jarvis_voice()
+        if self._voice is not None and hasattr(self._voice, "session_memory"):
+            self._voice.session_memory = self._memory
+        from narrative.personality_engine import get_personality_engine
+        self._personality_engine = get_personality_engine()
         from core.jarvis_reasoning_loop import JarvisCognitiveLoop
         self._cognitive_loop = JarvisCognitiveLoop(voice_engine=self._voice)
         self._lessons_store = LessonsStore()
@@ -1160,6 +1168,7 @@ class JarvisAPI:
             from core.agents.desktop_bridge import AgentBridge
             self._agent_bridge = AgentBridge(
                 speak_fn=self._speak_and_suppress_echo,
+                speak_response_fn=self._speak_and_suppress_echo,
                 display_fn=self._display_agent_line,
                 is_busy_fn=self._agent_tts_busy,
                 salutation_fn=lambda: JarvisMemory().get_salutation(),
@@ -1177,7 +1186,7 @@ class JarvisAPI:
             or getattr(self, '_ptt_active', False)
         )
 
-    def _display_agent_line(self, text: str):
+    def _display_agent_line(self, text: str, response_meta: Optional[dict] = None):
         """Show one narrated agent line in the chat transcript (same path as watchdog lines)."""
         if not text:
             return
@@ -1188,7 +1197,10 @@ class JarvisAPI:
             t_id = self._tts_turn_id
         self._emit("jarvis_stream_start", {"turn_id": t_id})
         self._emit("jarvis_stream_chunk", {"chunk": text, "turn_id": t_id})
-        self._emit("jarvis_answer", {"text": text, "mode": "agent", "turn_id": t_id})
+        self._emit("jarvis_answer", {
+            "text": text, "mode": "agent", "turn_id": t_id,
+            "response": {**(response_meta or {}), "text": text},
+        })
 
     def _try_agent_dispatch(self, text: str, source: str = "typed") -> bool:
         """Offer the request to the agents first. True means agents (or a yes/no) handled it."""
@@ -1387,7 +1399,11 @@ class JarvisAPI:
                 self._wake_engine.reset_cooldown(2.0)
             except Exception:
                 pass
-        self._memory.add("user", text)
+        from narrative.personality_engine import get_personality_engine
+        _pe = getattr(self, "_personality_engine", None) or get_personality_engine()
+        _pre_assess = _pe.classify(text, context={"history": getattr(self._memory, "history", [])[-8:]})
+        if _pre_assess.kind.value not in ("speech_control", "background_observation"):
+            self._memory.add("user", text)
         threading.Thread(target=self._run_process_input, args=(text, t0, source), daemon=True).start()
 
     def _on_skill_progress(self, finfo):
@@ -2039,8 +2055,39 @@ class JarvisAPI:
         if t0 is None:
             t0 = getattr(self, '_msg_t0', time.time())
         try:
-            # Agents first: returns as soon as tasks are dispatched (they run in the background).
-            if self._try_agent_dispatch(text, source):
+            # Conversational observations are not commands. This gate runs before
+            # broad agent routing so frustration or thinking aloud cannot launch tools.
+            from narrative.personality_engine import get_personality_engine
+            personality = getattr(self, "_personality_engine", None) or get_personality_engine()
+            history = getattr(getattr(self, "_memory", None), "history", [])
+            assessment = personality.classify(text, context={"history": history[-8:] if history else []})
+            if assessment.kind.value == "speech_control":
+                self.cancel_playback()
+                return
+            if assessment.conversational_only:
+                self._run_ask(text, t0=t0)
+                return
+
+            # Only explicit action requests reach Supervisor. A question or a
+            # sentence that mentions an action remains a conversation turn.
+            should_dispatch = assessment.may_dispatch_action
+            if not should_dispatch:
+                try:
+                    from core.agents.desktop_bridge import parse_confirmation
+                    bridge = getattr(self, "_agent_bridge", None)
+                    should_dispatch = bool(
+                        bridge and parse_confirmation(text) is not None and bridge.pending_task_ids()
+                    )
+                except Exception:
+                    should_dispatch = False
+            if should_dispatch and self._try_agent_dispatch(text, source):
+                return
+
+            # All non-explicit requests stay on the conversation path. This
+            # also prevents older keyword fast paths from opening apps, running
+            # skills, or launching navigation for quoted/hypothetical text.
+            if not assessment.may_dispatch_action:
+                self._run_ask(text, t0=t0)
                 return
 
             # Fast-path check: Window mode switching (Top-Center HUD notch vs God's Eye console)
@@ -2264,7 +2311,14 @@ class JarvisAPI:
                 and intent_name in ("general_covo", "query", "chitchat", "greeting", "farewell", "appreciation")
                 and not (entities and entities.get("target"))
             )
-            if is_covo_intent or JarvisCognitiveLoop.is_conversational_query(eff_text):
+            assessment = personality.classify(
+                eff_text,
+                context={"history": history[-8:] if history else []},
+            )
+            policy_conversation = not assessment.may_dispatch_action and assessment.kind.value in {
+                "question", "capability", "technical", "diagnostic", "follow_up",
+            }
+            if is_covo_intent or policy_conversation or JarvisCognitiveLoop.is_conversational_query(eff_text):
                 print(f"[TIMING] Intent classified: +{(time.time() - t0)*1000.0:.1f}ms (conversational bypass)")
                 from core.agent_router import log_intent_decision
                 log_intent_decision(eff_text, "conversational_query", "conversation")
@@ -3696,22 +3750,9 @@ class JarvisAPI:
                 tf.flush()
                 tmp_path = tf.name
 
-            cmd = None
-            if suffix == ".mp3":
-                if shutil.which("mpg123"):
-                    cmd = ["mpg123", "-q", tmp_path]
-                elif shutil.which("ffplay"):
-                    cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", tmp_path]
-            elif suffix == ".wav":
-                if shutil.which("aplay"):
-                    cmd = ["aplay", "-q", tmp_path]
-                elif shutil.which("ffplay"):
-                    cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", tmp_path]
-                elif shutil.which("mpg123"):
-                    cmd = ["mpg123", "-q", tmp_path]
-
-            if cmd:
-                proc = subprocess.Popen(cmd)
+            from core.audio_playback import play_file as _play_file
+            proc = _play_file(tmp_path)
+            if proc:
                 self._current_tts_proc = proc
                 approx_dur = max(1.5, len(audio_bytes) / 32000 if suffix == ".wav" else len(audio_bytes) / 4000)
                 self._tts_playback_until = time.time() + approx_dur
@@ -3748,7 +3789,7 @@ class JarvisAPI:
         """Barge-in: invalidate all older TTS turns immediately and kill active native audio."""
         return self.cancel_playback()
 
-    def _speak_and_suppress_echo(self, text: str):
+    def _speak_and_suppress_echo(self, text: str, response_meta: Optional[dict] = None):
         """Speak text via voice engine while registering it for self-echo suppression and setting TTS playback mute."""
         if not text or getattr(self, '_voice_muted', False):
             return
@@ -3764,14 +3805,33 @@ class JarvisAPI:
             self._tts_speaking = True
             if self._voice:
                 try:
-                    self._voice.speak(text)
+                    if self._window:
+                        self._speak_via_browser(text, response_meta)
+                    elif response_meta:
+                        self._voice.speak(text, response=response_meta)
+                    else:
+                        self._voice.speak(text)
                 except Exception as e:
                     print(f"[desktop] Voice speak error: {e}")
             self._tts_speaking = False
-            self._tts_playback_until = time.time() + 2.5  # tail buffer after playback completes
+            self._tts_playback_until = max(getattr(self, '_tts_playback_until', 0.0), time.time() + 2.5)  # tail buffer after playback completes
             with self._tts_turn_lock:
                 self._tts_turn_id += 1
             return True
+
+    def _speak_via_browser(self, text: str, response_meta: Optional[dict] = None):
+        """Play one spoken line on the browser's audio channel, so it never overlaps streamed speech."""
+        audio = self._voice.narrate(text, response=response_meta or {})
+        if not audio:
+            return
+        dur = max(1.5, len(audio) / 16000.0)
+        chunk_start = max(getattr(self, '_tts_playback_until', 0.0), time.time())
+        self._tts_playback_until = chunk_start + dur
+        self._emit("jarvis_audio_file", {
+            "audio": base64.b64encode(audio).decode("ascii"),
+            "text": text,
+            "turn_id": None,
+        })
 
     def save_config(self, cfg: dict):
         """Save settings from the UI back to config.yaml."""
@@ -4241,6 +4301,18 @@ class JarvisAPI:
     def _run_ask(self, question: str, t0: Optional[float] = None):
         if t0 is None:
             t0 = getattr(self, '_msg_t0', time.time())
+        from narrative.personality_engine import ResponseMode, get_personality_engine
+        history = getattr(getattr(self, "_memory", None), "history", [])
+        personality = getattr(self, "_personality_engine", None) or get_personality_engine()
+        context = {"history": history[-8:] if history else [], "current_text": question}
+        assessment = personality.classify(question, context=context)
+        response_meta = personality.response_metadata(assessment).to_dict()
+        if assessment.response_mode is ResponseMode.NO_RESPONSE:
+            return
+        if assessment.response_mode is ResponseMode.USER_INTERRUPTION:
+            self.cancel_playback()
+            return
+        speech_delivery = response_meta["delivery"]
         # Every answer gets a monotonically increasing TTS turn ID. The browser
         # uses it to discard late PCM from an older answer after barge-in/new input.
         with self._tts_turn_lock:
@@ -4301,7 +4373,8 @@ class JarvisAPI:
                     pcm_stream = self._voice.stream_fish_audio_pcm(
                         tts_text_queue,
                         is_interrupted_fn=check_interrupted,
-                        on_clause_sent=on_clause_sent
+                        on_clause_sent=on_clause_sent,
+                        response=response_meta,
                     )
                     pcm_coalesce_buffer = bytearray()
                     coalesce_text = ""
@@ -4410,12 +4483,15 @@ class JarvisAPI:
                             self._recent_agent_responses.pop(0)
 
                         print(f"[desktop] Handoff: Fallback narrating sentence: '{clean_sent[:50]}...'")
-                        audio_bytes = self._voice.narrate(clean_sent)
+                        sentence_meta = {**response_meta, "text": clean_sent}
+                        audio_bytes = self._voice.narrate(clean_sent, response=sentence_meta, delivery=speech_delivery)
                         if not check_interrupted() and audio_bytes:
                             pcm_bytes = self._decode_audio_to_pcm(audio_bytes)
                             prefetch_queue.put((pcm_bytes, audio_bytes, clean_sent))
                         elif check_interrupted():
                             break
+                        else:
+                            print(f"[desktop] No speech audio was produced for: '{clean_sent[:50]}'")
 
                 producer_thread = threading.Thread(target=fallback_producer, daemon=True)
                 producer_thread.start()
@@ -4453,15 +4529,16 @@ class JarvisAPI:
                                 "turn_id": tts_turn_id,
                             })
                         else:
-                            self._emit("jarvis_stop_pcm", {})
-                            is_wav = audio_bytes.startswith(b"RIFF")
-                            suffix = ".wav" if is_wav else ".mp3"
                             tts_state["emitted"] = True
                             dur = max(2.0, len(audio_bytes) / 32000.0)
                             chunk_start = max(getattr(self, '_tts_playback_until', 0.0), time.time())
                             self._tts_playback_until = chunk_start + dur + 0.5
-                            print(f"[desktop] Handoff: Playing fallback audio natively ({len(audio_bytes)} bytes)")
-                            self._play_audio_natively(audio_bytes, suffix=suffix, wait=True)
+                            print(f"[desktop] Handoff: Sending fallback audio to the browser ({len(audio_bytes)} bytes)")
+                            self._emit("jarvis_audio_file", {
+                                "audio": base64.b64encode(audio_bytes).decode("ascii"),
+                                "text": sentence,
+                                "turn_id": tts_turn_id,
+                            })
                     except Exception as e:
                         print(f"[desktop] TTS synthesis pipeline error: {e}")
 
@@ -4548,8 +4625,12 @@ class JarvisAPI:
             if self._voice:
                 sentence_buffer += tok
                 # Fast sentence boundary: trigger TTS with natural cadence.
-                # 1. Full sentence end boundary with acronym and decimal protection:
-                sentence_regex = r'(?:(?<!\b[A-Z])(?<!\d)[.!?]+(?=\s+[A-Z0-9"\'\u201c\u2018]|\n|$|\s*$))'
+                # 1. Full sentence end boundary with acronym, abbreviation, and decimal protection:
+                sentence_regex = (
+                    r'(?:(?<!\b[A-Z])(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bSr)(?<!\bJr)(?<!\bvs)'
+                    r'(?<!\bMrs)(?<!\bProf)(?<!\be\.g)(?<!\bi\.e)(?<!\betc)(?<!\bFig)'
+                    r'(?<!\d)[.!?]+(?=\s+[A-Z0-9"\'\u201c\u2018]|\n|$|\s*$))'
+                )
                 m = re.search(sentence_regex, sentence_buffer)
                 min_end_len = 4 if sent_count == 0 else 12
                 if m and m.end() >= min_end_len:
@@ -4560,33 +4641,18 @@ class JarvisAPI:
                         queue_spoken_text(clean_sentence)
                     return
 
-                # VoiceOS Low-Latency Clause Streaming:
-                # If this is the initial phrase (sent_count == 0) or subsequent natural clause:
+                # VoiceOS Clause Streaming: split only on long clauses so Fish Audio keeps natural word coarticulation.
                 clause_regex = r'[,:;—–]\s+'
                 cm = re.search(clause_regex, sentence_buffer)
                 if cm:
                     words = sentence_buffer[:cm.start()].split()
-                    min_words = 1 if sent_count == 0 else 4
-                    min_start = 3 if sent_count == 0 else 12
-                    if cm.start() >= min_start and len(words) >= min_words:
+                    if cm.start() >= 40 and len(words) >= 8:
                         sentence = sentence_buffer[:cm.end()].strip()
                         sentence_buffer = sentence_buffer[cm.end():].lstrip()
                         if len(sentence) >= 3:
                             clean_sentence = re.sub(r'(\w+)_(\w+)', r'\1 \2', sentence).replace('_', ' ')
                             queue_spoken_text(clean_sentence)
                         return
-
-                # Fast early speech start: if sent_count == 0 and buffer has >= 4 words on space boundary,
-                # immediately dispatch opening words to synthesize in parallel with remaining LLM output (<200ms TTFA)
-                if sent_count == 0:
-                    words = sentence_buffer.split()
-                    if len(words) >= 4 and sentence_buffer.endswith((' ', '\t', '\n')):
-                        sentence = sentence_buffer.strip()
-                        sentence_buffer = ""
-                        if len(sentence) >= 3:
-                            clean_sentence = re.sub(r'(\w+)_(\w+)', r'\1 \2', sentence).replace('_', ' ')
-                            queue_spoken_text(clean_sentence)
-                            return
 
                 # 2. Word boundary safety flush for unusually long unpunctuated run-on output (160+ chars)
                 if len(sentence_buffer) > 160:
@@ -4834,6 +4900,8 @@ class JarvisAPI:
             return
 
         print(f"[desktop] Emitting jarvis_answer (turn={tts_turn_id}, text_len={len(result.get('text', ''))})")
+        final_response_meta = {**response_meta, **(result.get("response") or {})}
+        final_response_meta["text"] = result.get("text", "Done.")
         self._emit("jarvis_answer", {
             "text": result.get("text", "Done."),
             "audio": None,
@@ -4844,6 +4912,7 @@ class JarvisAPI:
             "show_panel": result.get("show_panel", False),
             "search_query": result.get("search_query", ""),
             "turn_id": tts_turn_id,
+            "response": final_response_meta,
         })
         print(f"[TIMING] Message done: +{(time.time() - t0)*1000.0:.1f}ms")
         if result.get("open_dialog"):
@@ -4900,6 +4969,10 @@ class JarvisAPI:
 
             # Signal frontend that all TTS chunks have been emitted
             self._emit("jarvis_tts_stream_end", {"turn_id": tts_turn_id})
+            if not tts_state["emitted"] and result.get("text") and not is_turn_stale():
+                fallback_text = self._voice._sanitize_text_for_speech(result.get("text", "")) if self._voice else result.get("text", "")
+                if fallback_text:
+                    self._emit("jarvis_tts_browser_fallback", {"text": fallback_text, "turn_id": tts_turn_id})
 
             # Wait for browser-side Web Audio playback completion
             if tts_state.get("emitted"):
@@ -6822,7 +6895,7 @@ def setup_jarvis_bottle_routes(app, server_root_path, api=None, server_uid=None,
         bottle.response.content_type = 'application/json'
         body = bottle.request.json or {}
         text = body.get('text', '')
-        ok = self.copy_text_to_clipboard(text)
+        ok = bool(api and hasattr(api, 'copy_text_to_clipboard') and api.copy_text_to_clipboard(text))
         return json.dumps({"success": ok})
 
     @app.route('/api/geolocate/copy_clipboard', method=['POST', 'OPTIONS'])

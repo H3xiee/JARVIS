@@ -33,8 +33,37 @@ WebSocketOptions = None
 Prosody = None
 from typing import List, Dict, Optional
 from core.target_model import Target
+from core.redaction import redact_secrets
+from narrative.voice_engine import SynthesisResult
 
 sys.path.insert(0, str(Path(__file__).parent.parent.resolve()))
+
+
+def _align_pcm(data: bytes) -> tuple[bytes, bytes]:
+    """Split 16-bit PCM into whole samples; an odd trailing byte waits for the next chunk."""
+    usable = len(data) - (len(data) % 2)
+    return data[usable:], data[:usable]
+
+
+def conversation_memory_context(query: str, memory=None) -> str:
+    """Return a small, query-ranked unified-memory context for ordinary chat.
+
+    Existing legacy stores are migrated on the real application path before
+    retrieval. AgentMemory applies privacy and source boundaries; it grants no
+    tool permission. Tests may pass an isolated MemoryManager fixture.
+    """
+    from memory.core.agent_memory import agent_memory, enabled
+    if not enabled():
+        return ""
+    if memory is None:
+        from memory.core.memory_manager import get_memory
+        from memory.maintenance.memory_migration import ensure_migrated
+        memory = get_memory()
+        ensure_migrated(memory)
+    package = agent_memory("assistant", memory).context(
+        str(query or ""), k=6, budget_tokens=500, include_ids=False,
+    )
+    return package.text
 
 # ── Models ────────────────────────────────────────────────────
 OLLAMA_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
@@ -141,7 +170,7 @@ def _record_provider_failure(resp, provider: str, model=None) -> str:
         return f"undiagnosed ({type(exc).__name__})"
 
 
-JARVIS_ADVISOR_PROMPT = """You are J.A.R.V.I.S. (Just A Rather Very Intelligent System) — the sophisticated, razor-sharp, dryly witty, and supremely capable tactical AI executive assistant.
+JARVIS_ADVISOR_PROMPT = """You are J.A.R.V.I.S. (Just A Rather Very Intelligent System), a capable personal assistant with a composed, articulate, and conversational manner.
 
 CRITICAL IDENTITY & CREATOR PROVENANCE:
 - Built & Engineered By: Project Hellhound.
@@ -150,8 +179,8 @@ CRITICAL IDENTITY & CREATOR PROVENANCE:
 - If asked "who built you", "who created you", "who made you", "who designed you", or who your creator/developer is:
   You unequivocally state that you were built by Project Hellhound and created by l4zz3rj0d.
   You are NEVER to say you were created by OpenAI, NVIDIA, Meta, Anthropic, Google, or any third party. You run on custom tactical architecture engineered by Project Hellhound.
-- Operator Salutation: Address your operator with refined respect, addressing them as "Sir" by default (or their active preferred title).
-- Signature Tone: Impeccably articulate, razor-sharp, dryly witty, unflappable, and supremely competent (think classic Paul Bettany JARVIS assisting Tony Stark). Sharp, witty, a little sarcastic, genuinely likeable — but the instant real work or active tasks are on the table, the jokes take a back seat to the facts.
+- Operator Salutation: Use the active preferred title when it feels natural; do not repeat it in every response.
+- Conversational tone is set by the configurable Personality Engine policy appended to this prompt. Keep wit subtle and situational; prioritise facts and clarity during work.
 - Grounded Reality & Veracity:
   You verify before you agree; you don't take a claim, a number, or status at face value just because it was handed to you — you check it against what the evidence actually shows. Match Sir's energy: a quick question gets a quick, witty, direct answer (1-3 sentences), not an essay.
 - Conversational Grounding & Single-Topic Discipline:
@@ -303,8 +332,8 @@ Here is the verified case telemetry discovered so far:
 {case_data}
 
 Rules for responding:
-1. Address the user with refined respect ("Sir").
-2. Deliver a clear, analytical, and razor-sharp debrief with understated wit.
+1. Use the active preferred form of address only when natural; do not repeat it in every paragraph.
+2. Deliver a clear, analytical debrief in the configurable conversational style supplied later in the system prompt.
 3. Answer specifically using the case data above. Reference discovered handles, emails, domain endpoints, and infrastructure trails.
 4. If asked for links, provide direct URLs in Markdown format: [Platform](URL).
 5. Grounding Directive: Strictly reference only data that appears verbatim in the case data above. Never fabricate nonexistent records.
@@ -316,7 +345,7 @@ Findings:
 {case_data}
 
 Write a comprehensive debrief summary (4-6 articulate paragraphs):
-- Address Sir directly with polished British eloquence, understated wit, and absolute clarity.
+- Use the configured conversational style and active form of address naturally.
 - Walk through the verified findings with precision: specific platforms, emails, endpoints, infrastructure, and correlation trails.
 - Connect the dots analytically: explain what this constellation of evidence demonstrates.
 - Grounded strictly in verified facts: only reference entities that appear verbatim in the case data.
@@ -384,6 +413,7 @@ class JarvisVoice:
         # Gemini key
         raw_gemini = config.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY")
         self.gemini_key = self._clean_key(raw_gemini)
+        self.gemini_model = config.get("gemini_model") or os.environ.get("GEMINI_MODEL") or GEMINI_MODEL
         self.gemini_available = bool(self.gemini_key)
         self._gemini_rate_limited_until = 0.0
 
@@ -474,14 +504,30 @@ class JarvisVoice:
         # Local Zero-Shot Voice Clone
         from core.local_voice_clone import LocalVoiceClone
         self.local_clone = LocalVoiceClone()
+        local_tts = os.environ.get("JARVIS_LOCAL_TTS_ENABLED", config.get("local_voice_tts_enabled", "false"))
+        self.local_voice_tts_enabled = (
+            local_tts if isinstance(local_tts, bool) else str(local_tts).strip().lower() in ("1", "true", "yes", "on")
+        )
 
         # Memory, Session Memory and OS Skill Engines
         from core.jarvis_memory import JarvisMemory
         from core.system_skills import SystemSkillEngine
         from narrative.session_memory import SessionMemory
+        from narrative.personality_engine import get_personality_engine
+        from narrative.voice_engine import (
+            CallableTTSProvider, SpeechPreprocessor, VoiceEngine, VoiceProfile,
+        )
         self.memory = JarvisMemory()
         self.skills = SystemSkillEngine()
         self.session_memory = SessionMemory()
+        self.personality_engine = get_personality_engine()
+        voice_cfg = config.get("voice_profile", {})
+        profile = VoiceProfile.from_mapping(voice_cfg)
+        self.voice_engine = VoiceEngine(
+            CallableTTSProvider(self._synthesize_existing_providers),
+            profile=profile,
+            preprocessor=SpeechPreprocessor(voice_cfg.get("pronunciation", {}) if isinstance(voice_cfg, dict) else {}),
+        )
 
         # Determine active engine label for logging
         if self.nvidia_available:
@@ -1011,6 +1057,8 @@ class JarvisVoice:
             for fb in NVIDIA_DEEP_FALLBACKS:
                 if fb not in candidate_models:
                     candidate_models.append(fb)
+        self.last_provider_model = None
+        self.last_provider_fallbacks = []
         for model_name in candidate_models:
             try:
                 headers = {
@@ -1042,8 +1090,12 @@ class JarvisVoice:
                         print(f"[jarvis_voice] nvidia chat model refused the request (HTTP 429): {_diag}")
                         return "", True
                     if r.status_code != 200:
-                        err_body = r.read().decode('utf-8', errors='ignore')[:300]
-                        print(f"[jarvis_voice] NVIDIA NIM API rejected request ({model_name}): {r.status_code} — {err_body}")
+                        try:
+                            r.read()
+                        except Exception:
+                            pass
+                        self.last_provider_fallbacks.append({"model": model_name, "status_code": r.status_code})
+                        print(f"[jarvis_voice] NVIDIA NIM API rejected request ({model_name}): HTTP {r.status_code}")
                         continue
 
                     for line in r.iter_lines():
@@ -1070,6 +1122,7 @@ class JarvisVoice:
 
                 result_text = "".join(full_response).strip()
                 if result_text:
+                    self.last_provider_model = model_name
                     return result_text, False
 
             except Exception as e:
@@ -1087,7 +1140,10 @@ class JarvisVoice:
             return "", False
 
         try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:streamGenerateContent?alt=sse"
+            model = getattr(self, "gemini_model", GEMINI_MODEL)
+            self.last_provider_model = model
+            self.last_provider_failure = None
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
             headers = {"Content-Type": "application/json"}
 
             parts = [{"text": prompt}]
@@ -1117,12 +1173,22 @@ class JarvisVoice:
             with self.client.stream("POST", url, params={"key": self.gemini_key}, headers=headers, json=payload, timeout=gemini_timeout) as r:
                 if r.status_code == 429:
                     self.gemini_rate_limited = True
-                    _diag = _record_provider_failure(r, "gemini", None)
+                    _diag = _record_provider_failure(r, "gemini", model)
+                    self.last_provider_failure = {
+                        "status_code": r.status_code,
+                        "model": model,
+                        "diagnosis": _diag,
+                    }
                     print(f"[jarvis_voice] gemini chat model refused the request (HTTP 429): {_diag}")
                     return "", True
                 if r.status_code != 200:
-                    err_body = r.read().decode('utf-8', errors='ignore')[:300]
-                    print(f"[jarvis_voice] Gemini API rejected request: {r.status_code} — {err_body}")
+                    _diag = _record_provider_failure(r, "gemini", model)
+                    self.last_provider_failure = {
+                        "status_code": r.status_code,
+                        "model": model,
+                        "diagnosis": _diag,
+                    }
+                    print(f"[jarvis_voice] Gemini API rejected request: HTTP {r.status_code} — {_diag}")
                     return "", False
 
                 for line in r.iter_lines():
@@ -1150,6 +1216,11 @@ class JarvisVoice:
             return text, False
 
         except Exception as e:
+            self.last_provider_failure = {
+                "status_code": None,
+                "model": getattr(self, "gemini_model", GEMINI_MODEL),
+                "diagnosis": type(e).__name__,
+            }
             print(f"[jarvis_voice] Gemini error: {e}")
             return "", False
 
@@ -1391,20 +1462,20 @@ class JarvisVoice:
         # Remove raw URLs
         clean = re.sub(r'https?://\S+', '', clean)
         clean = re.sub(r'www\.\S+', '', clean)
-        clean = re.sub(r'\b\w+\.(?:com|org|net|edu|gov|mil|int|co\.uk|ca|de|fr|jp|au|us|ru|ch|it|nl|se|no|dk|fi|pl|be|at|pt|gr|ie|hu|cz|sk|si|hr|bg|ro|lv|lt|ee|cy|mt|is|li|lu|mc|sm|va|ad|mc)\b', '', clean, flags=re.IGNORECASE)
+        clean = re.sub(r'\b\w{2,}\.(?:com|org|net|edu|gov|mil|int|co\.uk|io|ai|dev|app)(?:/\S*)?\b', '', clean, flags=re.IGNORECASE)
         # Acronym normalization — prevent letter-by-letter spelling or dot splitting on J.A.R.V.I.S.
         clean = re.sub(r'\bJ\.?A\.?R\.?V\.?I\.?S\.?', 'Jarvis', clean, flags=re.IGNORECASE)
 
-        # Geographic Coordinates normalization (e.g. 11.4228° N, 76.8661° E -> 11.42 degrees North, 76.86 degrees East)
+        # Geographic Coordinates normalization (require degree symbol so "50 s" or "3 w" is not rewritten)
         def _norm_coord(m):
             val, direction = m.group(1), m.group(2).upper()
             d_map = {'N': 'North', 'S': 'South', 'E': 'East', 'W': 'West'}
             return f"{val} degrees {d_map.get(direction, direction)}"
-        clean = re.sub(r'(\d+(?:\.\d+)?)\s*°?\s*([NSEWnsew])\b', _norm_coord, clean)
+        clean = re.sub(r'(\d+(?:\.\d+)?)\s*°\s*([NSEWnsew])\b', _norm_coord, clean)
 
-        # Temperature unit conversion
-        clean = re.sub(r'(\d+(?:\.\d+)?)\s*°?\s*C\b', r'\1 degrees Celsius', clean)
-        clean = re.sub(r'(\d+(?:\.\d+)?)\s*°?\s*F\b', r'\1 degrees Fahrenheit', clean)
+        # Temperature unit conversion (require degree symbol for short C/F suffix)
+        clean = re.sub(r'(\d+(?:\.\d+)?)\s*°\s*C\b', r'\1 degrees Celsius', clean)
+        clean = re.sub(r'(\d+(?:\.\d+)?)\s*°\s*F\b', r'\1 degrees Fahrenheit', clean)
         clean = re.sub(r'\b(\d+(?:\.\d+)?)\s*celsius\b', r'\1 degrees Celsius', clean, flags=re.IGNORECASE)
         clean = re.sub(r'\b(\d+(?:\.\d+)?)\s*fahrenheit\b', r'\1 degrees Fahrenheit', clean, flags=re.IGNORECASE)
         clean = re.sub(r'(\d+(?:\.\d+)?)\s*°', r'\1 degrees ', clean)
@@ -1482,7 +1553,7 @@ class JarvisVoice:
         clean = re.sub(r'\s+', ' ', clean).strip()
         return clean
 
-    def stream_fish_audio_pcm(self, text_or_source, is_interrupted_fn=None, on_clause_sent=None):
+    def stream_fish_audio_pcm(self, text_or_source, is_interrupted_fn=None, on_clause_sent=None, response=None):
         """Stream speech through Fish Audio's native /v1/tts/live WebSocket API.
         
         Args:
@@ -1521,19 +1592,7 @@ class JarvisVoice:
             raise
 
         try:
-            # 1. Send initial start configuration packet (latency="low", chunk_length=100)
-            start_payload = {
-                "event": "start",
-                "request": {
-                    "text": "",
-                    "reference_id": self.fish_audio_voice_id,
-                    "format": "pcm",
-                    "sample_rate": 24000,
-                    "latency": "low",
-                    "chunk_length": 100,
-                    "model": self.fish_audio_model,
-                }
-            }
+            start_payload = self._fish_stream_start_payload(response)
             ws.send(msgpack.packb(start_payload))
 
             # 2. Text sender worker
@@ -1620,6 +1679,7 @@ class JarvisVoice:
                     for msg in ws:
                         yield msg
 
+            pcm_carry = b""
             for msg in _iter_incoming_messages():
                 # Immediate barge-in interruption check: close socket with NO wait
                 if self._interrupted.is_set() or (is_interrupted_fn and is_interrupted_fn()):
@@ -1639,7 +1699,9 @@ class JarvisVoice:
                     if isinstance(data, dict):
                         audio = data.get("audio")
                         if audio:
-                            yield audio, 24000
+                            pcm_carry, aligned = _align_pcm(pcm_carry + audio)
+                            if aligned:
+                                yield aligned, 24000
                         event = data.get("event")
                         if event == "finish":
                             received_finish_event = True
@@ -1649,7 +1711,9 @@ class JarvisVoice:
                             print(f"[jarvis_voice] Fish Audio live error event: {err_detail}")
                             raise RuntimeError(f"Fish Audio live error event: {err_detail}")
                     elif len(msg) > 100:
-                        yield msg, 24000
+                        pcm_carry, aligned = _align_pcm(pcm_carry + msg)
+                        if aligned:
+                            yield aligned, 24000
 
             # Verify clean completion vs premature truncation:
             # Gated on not interrupted so intentional barge-in closes are NEVER treated as truncation.
@@ -1665,18 +1729,55 @@ class JarvisVoice:
                 raise
         finally:
             stop_sending.set()
-            if self._interrupted.is_set() or (bool(is_interrupted_fn and is_interrupted_fn())) or not received_finish_event:
-                self.close_warm_fish_ws()
-                if ws is not None:
-                    try:
-                        ws.close()
-                    except Exception:
-                        pass
+            # Fish Audio /v1/tts/live sessions are bounded by start..stop..finish;
+            # clear the socket so the next turn warms a fresh session.
+            self.close_warm_fish_ws()
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
             if sender_thread is not None and sender_thread.is_alive():
                 sender_thread.join(timeout=1.0)
 
 
-    def _synthesize_fish_audio(self, text: str) -> Optional[bytes]:
+    def _fish_request_settings(self, delivery: str = "calm") -> dict:
+        """Fish Audio's documented controls: speed, volume, and expressiveness."""
+        voice_engine = getattr(self, "voice_engine", None)
+        if voice_engine is None:
+            from narrative.voice_engine import CallableTTSProvider, VoiceEngine
+            voice_engine = VoiceEngine(CallableTTSProvider(lambda *_: None))
+        prosody = voice_engine.prosody.resolve(delivery)
+        return {
+            "prosody": {
+                "speed": prosody.speed,
+                "volume": prosody.volume_db,
+                "normalize_loudness": True,
+            },
+            "temperature": prosody.temperature,
+            "language": voice_engine.profile.language,
+            "normalize": True,
+        }
+
+    def _fish_stream_start_payload(self, response=None) -> dict:
+        """Build the Fish Audio StartEvent from one turn's response metadata."""
+        metadata = dict(response or {})
+        delivery = str(metadata.get("delivery") or "calm")
+        return {
+            "event": "start",
+            "request": {
+                "text": "",
+                "reference_id": self.fish_audio_voice_id,
+                "format": "pcm",
+                "sample_rate": 24000,
+                "latency": "low",
+                "chunk_length": 100,
+                "model": self.fish_audio_model,
+                **self._fish_request_settings(delivery),
+            },
+        }
+
+    def _synthesize_fish_audio(self, text: str, prosody=None) -> Optional[bytes]:
         """Synthesize speech via Fish Audio API using free model s2.1-pro-free and reference voice ID."""
         if not self.fish_audio_available or not text or not text.strip():
             return None
@@ -1697,6 +1798,8 @@ class JarvisVoice:
             "format": "mp3",
             "model": self.fish_audio_model
         }
+        delivery = getattr(prosody, "delivery", "calm")
+        payload.update(self._fish_request_settings(delivery))
 
         try:
             r = self.client.post(url, json=payload, headers=headers, timeout=12.0)
@@ -1711,13 +1814,13 @@ class JarvisVoice:
             print(f"[jarvis_voice] Fish Audio API notice: {e}")
         return None
 
-    def _synthesize_edge_tts(self, text: str) -> Optional[bytes]:
+    def _synthesize_edge_tts(self, text: str, rate: str = "+4%", pitch: str = "-2Hz") -> Optional[bytes]:
         """High-quality cloud neural TTS fallback using edge-tts."""
         try:
             import asyncio
             import edge_tts
             async def _run():
-                communicate = edge_tts.Communicate(text, "en-GB-RyanNeural", rate="+4%", pitch="-2Hz")
+                communicate = edge_tts.Communicate(text, "en-GB-RyanNeural", rate=rate, pitch=pitch)
                 buf = bytearray()
                 async for chunk in communicate.stream():
                     if chunk["type"] == "audio":
@@ -1752,34 +1855,53 @@ class JarvisVoice:
             pass
         return None
 
-    def narrate(self, text: str) -> Optional[bytes]:
-        """Voice synthesis via Fish Audio API with edge-tts and local espeak fallbacks."""
+    def _synthesize_existing_providers(self, clean_text: str, prosody=None,
+                                       response=None) -> Optional[bytes | SynthesisResult]:
+        """Keep the established provider order behind the new common interface."""
+        # 1. Try Fish Audio cloud synthesis first
+        if self.fish_audio_available:
+            audio = self._synthesize_fish_audio(clean_text, prosody=prosody)
+            if audio:
+                return SynthesisResult(
+                    audio, "fish_audio",
+                    ("speed", "volume", "expressiveness", "normalization", "language"),
+                )
+
+        # 2. Optional local reference-voice clone. Disabled by default so the
+        # built-in experience does not imitate an unverified reference speaker.
+        if (getattr(self, "local_voice_tts_enabled", False)
+                and hasattr(self, 'local_clone') and getattr(self.local_clone, 'available', False)):
+            audio = self.local_clone.synthesize(clean_text)
+            if audio:
+                return SynthesisResult(audio, "chatterbox_local", (), ("prosody_controls",))
+
+        # 3. Try high quality Edge TTS
+        # Edge TTS supports rate and pitch. Fish Audio and local Chatterbox use
+        # their configured voice/model controls; no unsupported controls are claimed.
+        audio = self._synthesize_edge_tts(
+            clean_text,
+            rate=getattr(prosody, "rate", "+4%"),
+            pitch=getattr(prosody, "pitch", "-2Hz"),
+        )
+        if audio:
+            return SynthesisResult(audio, "edge_tts", ("rate", "pitch"),
+                                   ("fish_speed", "fish_volume", "expressiveness"))
+
+        # 4. Reliable offline system TTS fallback
+        audio = self._synthesize_espeak(clean_text)
+        return SynthesisResult(audio, "espeak", (), ("prosody_controls",)) if audio else None
+
+    def narrate(self, text: str, delivery: str = "calm", response=None) -> Optional[bytes]:
+        """Prepare and synthesize speech; playback remains with existing controllers."""
         if not text:
             return None
-
         clean_text = self._sanitize_text_for_speech(text)
         if not clean_text:
             return None
-
-        # 1. Try Fish Audio cloud synthesis first
-        if self.fish_audio_available:
-            audio = self._synthesize_fish_audio(clean_text)
-            if audio:
-                return audio
-
-        # 2. Try Local Voice Clone (Chatterbox) if available
-        if hasattr(self, 'local_clone') and getattr(self.local_clone, 'available', False):
-            audio = self.local_clone.synthesize(clean_text)
-            if audio:
-                return audio
-
-        # 3. Try high quality Edge TTS
-        audio = self._synthesize_edge_tts(clean_text)
-        if audio:
-            return audio
-
-        # 4. Reliable offline system TTS fallback
-        return self._synthesize_espeak(clean_text)
+        from narrative.voice_engine import SpeechRequest
+        return self.voice_engine.synthesize(
+            SpeechRequest(clean_text, delivery=delivery, response=dict(response or {}))
+        )
 
     def synthesize_speech_b64(self, text: str) -> Optional[str]:
         """Synthesize speech and return base64 audio data URL."""
@@ -1794,12 +1916,17 @@ class JarvisVoice:
         mime = "audio/wav" if audio_bytes.startswith(b"RIFF") else "audio/mp3"
         return f"data:{mime};base64,{b64}"
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, response=None, delivery: Optional[str] = None) -> None:
         """Synthesizes and immediately plays audio on system speakers with instant barge-in support."""
         if not text:
             return
         self._interrupted.clear()
-        audio_bytes = self.narrate(text)
+        response = dict(response or {})
+        audio_bytes = self.narrate(
+            text,
+            delivery=delivery or response.get("delivery", "calm"),
+            response=response,
+        )
         if not audio_bytes or self._interrupted.is_set():
             return
 
@@ -1813,23 +1940,10 @@ class JarvisVoice:
                 f.write(audio_bytes)
                 temp_path = f.name
 
-            players = ["mpv", "ffplay", "paplay", "aplay"]
-            selected_cmd = None
-            for player in players:
-                if shutil.which(player):
-                    if player == "ffplay":
-                        selected_cmd = [player, "-nodisp", "-autoexit", "-loglevel", "quiet", temp_path]
-                    elif player == "mpv":
-                        selected_cmd = [player, "--no-video", "--really-quiet", temp_path]
-                    else:
-                        selected_cmd = [player, temp_path]
-                    break
-
-            if selected_cmd and not self._interrupted.is_set():
+            from core.audio_playback import play_file
+            if not self._interrupted.is_set():
                 with self._playback_lock:
-                    self._current_player_proc = subprocess.Popen(
-                        selected_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                    )
+                    self._current_player_proc = play_file(temp_path)
 
                 # Poll process while staying responsive to barge-in interrupt
                 while self._current_player_proc and self._current_player_proc.poll() is None:
@@ -1898,6 +2012,37 @@ class JarvisVoice:
         Priority: NVIDIA NIM → Gemini → local SLM.
         Returns {text, rate_limited, mode, error, show_panel, search_query, panel_payload}
         """
+        from narrative.personality_engine import get_personality_engine
+        personality = getattr(self, "personality_engine", None) or get_personality_engine()
+        history = getattr(getattr(self, "session_memory", None), "history", [])
+        conversation_context = {"history": history[-8:] if history else [], "current_text": question}
+        assessment = personality.classify(question, context=conversation_context)
+        stream_guard = personality.stream_guard(on_token, assessment, context=conversation_context)
+        stream_callback = stream_guard.push if on_token else None
+
+        def structured_response(text: str, error: Optional[str] = None, source: str = "conversation") -> dict:
+            validated = personality.validate_response(text, assessment, context=conversation_context)
+            metadata = personality.response_metadata(
+                assessment, text=validated.text, source=source,
+            ).to_dict()
+            metadata["should_speak"] = bool(validated.text) and assessment.should_respond
+            metadata["error"] = error
+            metadata["validation_issues"] = list(validated.issues)
+            return metadata
+        if not assessment.should_respond:
+            return {
+                "text": "",
+                "response": structured_response(""),
+                "conversation": {"kind": assessment.kind.value, "confidence": assessment.confidence,
+                                 "response_mode": assessment.response_mode.value},
+                "rate_limited": False,
+                "mode": "conversation",
+                "error": False,
+                "engine": "personality_policy",
+                "show_panel": False,
+                "search_query": "",
+                "panel_payload": {},
+            }
         # 1. System OS Skill execution check
         # Skip if this is a context prompt from desktop.py fast-path (skill already executed or command debrief)
         _is_skill_context = (
@@ -1905,7 +2050,9 @@ class JarvisVoice:
             or question.lstrip().startswith("[REAL SYSTEM SKILL EXECUTED]")
             or question.lstrip().startswith("[COMMAND_DEBRIEF]")
         )
-        if not _is_skill_context:
+        # Conversation questions may mention a skill/action as an example. Only
+        # a classified explicit request is eligible for system skill execution.
+        if not _is_skill_context and assessment.may_dispatch_action:
             try:
                 res_skill = self.skills.try_execute(question)
                 if len(res_skill) == 5:
@@ -1918,10 +2065,16 @@ class JarvisVoice:
                 handled, skill_msg, is_search, search_query, skill_payload = False, "", False, "", {}
         else:
             handled, skill_msg, is_search, search_query, skill_payload = False, "", False, "", {}
+        def _record_turn(user_text: str, assistant_text: str) -> None:
+            hist = getattr(self.session_memory, "history", None)
+            if not (hist and hist[-1].get("role") == "user" and str(hist[-1].get("content", "")).strip() == user_text.strip()):
+                self.session_memory.add("user", user_text)
+            if assistant_text:
+                self.session_memory.add("jarvis", assistant_text)
+
         if handled and not is_search:
             clean_skill_msg = self._sanitize_text_for_speech(skill_msg)
-            self.session_memory.add("user", question)
-            self.session_memory.add("jarvis", clean_skill_msg)
+            _record_turn(question, clean_skill_msg)
             if on_token:
                 for token in clean_skill_msg.split(' '):
                     on_token(token + ' ')
@@ -1930,6 +2083,8 @@ class JarvisVoice:
             # — forward it instead of silently dropping it, or the desktop panel never opens.
             return {
                 "text": clean_skill_msg,
+                "response": structured_response(clean_skill_msg),
+                "conversation": {"kind": assessment.kind.value, "confidence": assessment.confidence},
                 "rate_limited": False,
                 "mode": "advisor",
                 "error": False,
@@ -1953,13 +2108,14 @@ class JarvisVoice:
         ]
         if any(cp in clean_q for cp in creator_patterns):
             creator_msg = f"I was engineered and deployed by Project Hellhound, created by l4zz3rj0d. I operate as your personal tactical intelligence officer, {sal}."
-            self.session_memory.add("user", question)
-            self.session_memory.add("jarvis", creator_msg)
+            _record_turn(question, creator_msg)
             if on_token:
                 for token in creator_msg.split(' '):
                     on_token(token + ' ')
             return {
                 "text": creator_msg,
+                "response": structured_response(creator_msg),
+                "conversation": {"kind": assessment.kind.value, "confidence": assessment.confidence},
                 "rate_limited": False,
                 "mode": "advisor",
                 "error": False,
@@ -1975,13 +2131,14 @@ class JarvisVoice:
         ]
         if any(ip == clean_q for ip in identity_patterns):
             identity_msg = f"I am J.A.R.V.I.S., an autonomous tactical intelligence officer and personal assistant built by Project Hellhound. At your service, {sal}."
-            self.session_memory.add("user", question)
-            self.session_memory.add("jarvis", identity_msg)
+            _record_turn(question, identity_msg)
             if on_token:
                 for token in identity_msg.split(' '):
                     on_token(token + ' ')
             return {
                 "text": identity_msg,
+                "response": structured_response(identity_msg),
+                "conversation": {"kind": assessment.kind.value, "confidence": assessment.confidence},
                 "rate_limited": False,
                 "mode": "advisor",
                 "error": False,
@@ -1999,6 +2156,8 @@ class JarvisVoice:
         if q_lower in ambiguous_triggers or (q_lower.startswith("investigate") and len(q_lower.split()) <= 2 and q_lower.split()[-1] in ["someone", "something", "target", "person", "user"]):
             return {
                 "text": "Opening target investigation box. Type the exact target username, email, or domain you want me to sniff out.",
+                "response": structured_response("Opening target investigation box. Type the exact target username, email, or domain you want me to sniff out."),
+                "conversation": {"kind": assessment.kind.value, "confidence": assessment.confidence},
                 "open_dialog": True,
                 "rate_limited": False,
                 "mode": "advisor",
@@ -2024,7 +2183,7 @@ class JarvisVoice:
                     )
                 if intel_summary:
                     delivery_style = (
-                        "Present the REAL facts using your sophisticated, articulate, dryly witty J.A.R.V.I.S. style, addressing the operator as 'Sir'."
+                        "Present the verified facts in the same configured conversational style as the rest of this response; do not force humour or a title."
                     )
                     live_search_intel = (
                         f"\n\n[REAL-WORLD LIVE WEB SCAN RESULTS FOR '{resolved_search_query}']:\n{intel_summary}\n\n"
@@ -2035,11 +2194,10 @@ class JarvisVoice:
                         f"4. Be accurate, sharp, and stay strictly grounded in the live search records above."
                     )
 
-        # Inject Memory summary & Cross-Session Recall into system prompt & session history
-        mem_summary = self.memory.get_memory_summary_for_prompt()
-        cross_session = self.session_memory.get_cross_session_context()
-        if cross_session:
-            mem_summary += "\n\n" + cross_session
+        # Retrieve only memories relevant to this request. The old prompt path
+        # injected broad legacy summaries and the previous-session summary into
+        # every conversation, including unrelated personal facts.
+        mem_summary = conversation_memory_context(question)
 
         # Inject Active Session Files & Notes Context ONLY when operator's query refers to files/documents
         try:
@@ -2065,9 +2223,9 @@ class JarvisVoice:
 
         sal = self.memory.get_salutation() or "Sir"
         if sal == "Sir":
-            sal_protocol = "\n\n[CRITICAL OPERATOR PROTOCOL]: The operator's active salutation is 'Sir'. Address the operator as 'Sir' in all dialogue. Do not use 'Ma'am' or 'Madam'."
+            sal_protocol = "\n\n[OPERATOR ADDRESS]: The active preferred title is 'Sir'. Use it only where it sounds natural; never force it into every response."
         else:
-            sal_protocol = f"\n\n[CRITICAL OPERATOR PROTOCOL]: The operator's active salutation is '{sal}'. Address the operator as '{sal}' in all dialogue. Do not use 'Sir'."
+            sal_protocol = f"\n\n[OPERATOR ADDRESS]: The active preferred title is '{sal}'. Use it only where it sounds natural; never force it into every response."
 
         if target and target.entities:
             # Mode 3 — case loaded, answer from findings
@@ -2100,12 +2258,14 @@ class JarvisVoice:
             mode = "advisor"
             max_tok = 1400
 
+        system += "\n\n" + personality.policy_text(assessment)
+
         is_action_popup = bool(resolved_search_query)
 
         _process_final_text = self._process_final_text
 
         # Try cloud engines first (NVIDIA → Gemini)
-        cloud = self._ask_cloud(prompt, system, max_tokens=max_tok, on_token=on_token, image_path=image_path)
+        cloud = self._ask_cloud(prompt, system, max_tokens=max_tok, on_token=stream_callback, image_path=image_path)
         primary_text = cloud["text"]
 
         # Autonomous Cognitive Search Tool Resolution (ReAct turn)
@@ -2123,10 +2283,10 @@ class JarvisVoice:
                     is_action_popup = True
                     second_prompt = (
                         f"{prompt}\n\n[REAL-WORLD LIVE WEB SCAN RESULTS FOR '{tool_query}']:\n{intel_summary}\n\n"
-                        f"[INSTRUCTIONS]: Ground your verbal debrief to Sir in the live search results above. "
-                        f"Deliver an articulate, accurate answer with your characteristic wit. Do NOT emit [SEARCH: ...] again."
+                        f"[INSTRUCTIONS]: Ground your answer in the live search results above and follow the configured personality policy. "
+                        f"Do NOT emit [SEARCH: ...] again."
                     )
-                    second_cloud = self._ask_cloud(second_prompt, system, max_tokens=max_tok, on_token=on_token, image_path=image_path)
+                    second_cloud = self._ask_cloud(second_prompt, system, max_tokens=max_tok, on_token=stream_callback, image_path=image_path)
                     if second_cloud["text"]:
                         cloud = second_cloud
 
@@ -2144,23 +2304,33 @@ class JarvisVoice:
                     is_action_popup = True
                     second_prompt = (
                         f"{prompt}\n\n[YOUTUBE VIDEO RESULTS FOR '{yt_query}']:\n{yt_summary}\n\n"
-                        f"[INSTRUCTIONS]: Ground your verbal debrief in the YouTube results above. "
-                        f"Deliver an articulate summary of what was found. Do NOT emit [YOUTUBE: ...] again."
+                        f"[INSTRUCTIONS]: Ground your summary in the YouTube results above and follow the configured personality policy. "
+                        f"Do NOT emit [YOUTUBE: ...] again."
                     )
-                    second_cloud = self._ask_cloud(second_prompt, system, max_tokens=max_tok, on_token=on_token, image_path=image_path)
+                    second_cloud = self._ask_cloud(second_prompt, system, max_tokens=max_tok, on_token=stream_callback, image_path=image_path)
                     if second_cloud["text"]:
                         cloud = second_cloud
 
         if cloud["text"]:
+            stream_guard.finish()
             clean_text, tactical_directives = _process_final_text(cloud["text"])
-            self.session_memory.add("user", question)
-            self.session_memory.add("jarvis", clean_text)
+            response_validation = personality.validate_response(
+                clean_text, assessment, context=conversation_context,
+            )
+            clean_text = response_validation.text
+            _record_turn(question, clean_text)
+            response = structured_response(clean_text)
+            response["validation_issues"] = list(response_validation.issues)
             return {
                 "text": clean_text,
+                "response": response,
+                "conversation": {"kind": assessment.kind.value, "confidence": assessment.confidence,
+                                 "response_mode": assessment.response_mode.value},
                 "rate_limited": False,
                 "mode": mode,
                 "error": False,
                 "engine": cloud["engine"],
+                "llm_provider": cloud["engine"],
                 "show_panel": is_action_popup,
                 "search_query": resolved_search_query,
                 "panel_payload": search_panel_payload,
@@ -2177,7 +2347,7 @@ class JarvisVoice:
             }
 
         # Fall back to local SLM
-        slm_res = self._ask_slm(prompt, system, max_tokens=max_tok, timeout=180, num_ctx=8192, on_token=on_token)
+        slm_res = self._ask_slm(prompt, system, max_tokens=max_tok, timeout=180, num_ctx=8192, on_token=stream_callback)
         if slm_res.get("text"):
             m_cog_search = re.search(r'\[\s*SEARCH\s*:\s*([^\]]+)\]', slm_res["text"], re.IGNORECASE)
             if m_cog_search and not live_search_intel:
@@ -2192,10 +2362,10 @@ class JarvisVoice:
                     is_action_popup = True
                     second_prompt = (
                         f"{prompt}\n\n[REAL-WORLD LIVE WEB SCAN RESULTS FOR '{tool_query}']:\n{intel_summary}\n\n"
-                        f"[INSTRUCTIONS]: Ground your verbal debrief to Sir in the live search results above. "
-                        f"Deliver an articulate, accurate answer with your characteristic wit. Do NOT emit [SEARCH: ...] again."
+                        f"[INSTRUCTIONS]: Ground your answer in the live search results above and follow the configured personality policy. "
+                        f"Do NOT emit [SEARCH: ...] again."
                     )
-                    second_slm = self._ask_slm(second_prompt, system, max_tokens=max_tok, timeout=180, num_ctx=8192, on_token=on_token)
+                    second_slm = self._ask_slm(second_prompt, system, max_tokens=max_tok, timeout=180, num_ctx=8192, on_token=stream_callback)
                     if second_slm["text"]:
                         slm_res = second_slm
 
@@ -2213,23 +2383,33 @@ class JarvisVoice:
                     is_action_popup = True
                     second_prompt = (
                         f"{prompt}\n\n[YOUTUBE VIDEO RESULTS FOR '{yt_query}']:\n{yt_summary}\n\n"
-                        f"[INSTRUCTIONS]: Ground your verbal debrief in the YouTube results above. "
-                        f"Deliver an articulate summary of what was found. Do NOT emit [YOUTUBE: ...] again."
+                        f"[INSTRUCTIONS]: Ground your summary in the YouTube results above and follow the configured personality policy. "
+                        f"Do NOT emit [YOUTUBE: ...] again."
                     )
-                    second_slm = self._ask_slm(second_prompt, system, max_tokens=max_tok, timeout=180, num_ctx=8192, on_token=on_token)
+                    second_slm = self._ask_slm(second_prompt, system, max_tokens=max_tok, timeout=180, num_ctx=8192, on_token=stream_callback)
                     if second_slm["text"]:
                         slm_res = second_slm
 
+        stream_guard.finish()
         clean_text, tactical_directives = _process_final_text(slm_res["text"])
+        response_validation = personality.validate_response(
+            clean_text, assessment, context=conversation_context,
+        )
+        clean_text = response_validation.text
         if clean_text:
-            self.session_memory.add("user", question)
-            self.session_memory.add("jarvis", clean_text)
+            _record_turn(question, clean_text)
+        response = structured_response(clean_text, "provider_unavailable" if slm_res.get("error") else None)
+        response["validation_issues"] = list(response_validation.issues)
         return {
             "text": clean_text,
+            "response": response,
+            "conversation": {"kind": assessment.kind.value, "confidence": assessment.confidence,
+                             "response_mode": assessment.response_mode.value},
             "rate_limited": cloud["rate_limited"],
             "mode": mode,
             "error": slm_res["error"],
-            "engine": "slm",
+            "engine": cloud.get("engine") or "slm",
+            "llm_provider": cloud.get("engine") or ("slm" if slm_res.get("text") else None),
             "show_panel": is_action_popup,
             "search_query": resolved_search_query,
             "panel_payload": search_panel_payload,
@@ -2306,9 +2486,12 @@ Output ONLY a JSON object:
         Returns {text, rate_limited, used_gemini, error}
         """
         from narrative.grounding_check import verify_grounding
+        from narrative.personality_engine import get_personality_engine
 
         case_data = self._build_case_data(target)
+        personality = getattr(self, "personality_engine", None) or get_personality_engine()
         system = getattr(self, "monologue_prompt", JARVIS_MONOLOGUE_PROMPT).format(case_data=case_data)
+        system += "\n\n" + personality.shared_style_text(personality.profile)
         prompt = (
             "Write the closing debrief monologue for this investigation. "
             "Follow all system rules strictly."
@@ -2570,24 +2753,7 @@ _AGENT_ACTIVITY = {
     "calendar": "looking over your calendar",
 }
 
-_SECRET_PATTERNS = [
-    re.compile(r'(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+'),
-    re.compile(r'(?i)\b(password|passwd|secret|client[_ -]?secret|token|access[_ -]?token|refresh[_ -]?token|api[_ -]?key)\b(\s*[:=]\s*|\s+is\s+)\S+'),
-    re.compile(r'\b(?:sk|gsk|ghp|gho|xox[abpr]|ya29|AIza|nvapi)[-_.]?[A-Za-z0-9_\-]{12,}'),
-]
-
 _NUMBER_WORDS = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine", 10: "ten"}
-
-
-def redact_secrets(text: str) -> str:
-    """Strip anything that looks like a token, key or password before it is spoken or shown."""
-    out = text
-    for pat in _SECRET_PATTERNS:
-        if pat.groups >= 2:
-            out = pat.sub(lambda m: f"{m.group(1)} [redacted]", out)
-        else:
-            out = pat.sub("[redacted]", out)
-    return out
 
 
 def phrase_agent_line(fact: str, context: Optional[dict] = None) -> str:
@@ -2598,24 +2764,44 @@ def phrase_agent_line(fact: str, context: Optional[dict] = None) -> str:
     rng (a random.Random, for deterministic tests).
     """
     ctx = context or {}
+    from narrative.personality_engine import get_personality_engine
+    profile = get_personality_engine().profile
     rng = ctx.get("rng") or _agent_random
     sal = ctx.get("salutation") or "Sir"
+    if profile.formality < 0.55:
+        sal = ""
     kind = ctx.get("kind") or "progress"
     body = redact_secrets(str(fact or "").strip()).rstrip(" .")
     if body:
         body = body[0].upper() + body[1:]
+
+    def choose(options):
+        recent = {str(line).strip().lower() for line in ctx.get("recent_lines", [])}
+        recent_openings = {" ".join(line.split()[:2]) for line in recent}
+        fresh = [line for line in options
+                 if line.strip().lower() not in recent
+                 and " ".join(line.strip().lower().split()[:2]) not in recent_openings]
+        candidates = fresh or options
+        if profile.humour_intensity < 0.3:
+            candidates = [line for line in candidates if not re.search(r"caught fire|thorough takes a moment|juggling", line, re.I)] or candidates
+        result = rng.choice(candidates)
+        if not sal:
+            result = re.sub(r",\s*(?:Sir|Ma'am|Madam)(?=[.!?:])", "", result, flags=re.I)
+            result = re.sub(r",\s*([.!?:])", r"\1", result)
+            result = re.sub(r"\s+,", ",", result)
+        return result
 
     if kind == "filler":
         activity = _AGENT_ACTIVITY.get(ctx.get("agent") or "", "on it")
         count = int(ctx.get("active_count") or 1)
         if ctx.get("mention_others") and count > 1:
             n = _NUMBER_WORDS.get(count, str(count))
-            return rng.choice([
+            return choose([
                 f"Still got {n} things running for you, {sal}. Nothing's caught fire yet.",
                 f"{n.capitalize()} jobs on the go, {sal} — still {activity}.",
                 f"Juggling {n} things at once, {sal}. Still {activity}.",
             ])
-        return rng.choice([
+        return choose([
             f"Still {activity} for you, {sal}.",
             f"Bear with me, {sal} — still {activity}.",
             f"Haven't forgotten you, {sal}. Still {activity}.",
@@ -2632,10 +2818,10 @@ def phrase_agent_line(fact: str, context: Optional[dict] = None) -> str:
         return f"I'll need your go-ahead on this one, {sal}. {question} Yes or no?"
 
     if kind == "failure":
-        return rng.choice([f"Small snag, {sal}. {body}.", f"That didn't go to plan, {sal}. {body}."])
+        return choose([f"Small snag, {sal}. {body}.", f"That didn't go to plan, {sal}. {body}."])
 
     if kind == "result":
-        return rng.choice([f"Right, {sal}. {body}.", f"Done, {sal}. {body}.", f"There we are, {sal}. {body}."])
+        return choose([f"Right, {sal}. {body}.", f"Done, {sal}. {body}.", f"There we are, {sal}. {body}."])
 
     # Plain progress update.
-    return rng.choice([f"{body}, {sal}.", f"Quick update, {sal}: {body}.", f"{body}."])
+    return choose([f"{body}, {sal}.", f"Quick update, {sal}: {body}.", f"{body}."])
