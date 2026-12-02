@@ -43,6 +43,18 @@ class SemanticMemory(Store):
                 "multi": bool(multi)}
         prior = [] if multi else [r for r in self._facts(subject, predicate) if r.data.get("object_key") != _norm(obj)]
         if prior:
+            from memory.intelligence.contradiction_detector import IMMUTABLE
+            if IMMUTABLE.search(predicate):
+                # An ordinary new assertion is not proof that an immutable fact
+                # changed. Keep both active so the contradiction detector can
+                # mark them disputed; an explicit user correction uses repo.correct.
+                rec = self.mm.remember(content, type=self.TYPE, category=category, entity=subject,
+                                       entity_kind=subject_kind, source_type=source, reference=reference,
+                                       verified=verified, confidence=confidence, importance=importance,
+                                       data=data, valid_from=valid_from)
+                self._link(rec, subject, predicate, obj, object_kind)
+                return rec
+        if prior:
             from memory.core.memory_types import SourceType
             if verified is None:
                 verified = source == SourceType.USER_CONFIRMED.value

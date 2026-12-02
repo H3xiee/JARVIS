@@ -12,6 +12,7 @@ class TaskState(str, Enum):
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
+    BLOCKED = "BLOCKED"
     MINIMIZED = "MINIMIZED"
 
 class TaskType(str, Enum):

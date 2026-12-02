@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 from memory.core.memory_types import MemoryRecord
 from memory.stores.base import Store, iso, now_dt
 
-OUTCOMES = ("success", "partial", "failure", "cancelled", "unknown")
+OUTCOMES = ("success", "partial", "failure", "cancelled", "blocked", "unknown")
 
 
 class EpisodicMemory(Store):
@@ -25,6 +25,11 @@ class EpisodicMemory(Store):
                importance: Optional[float] = None, tags=(), entity_kind: str = "other") -> MemoryRecord:
         if outcome not in OUTCOMES:
             raise ValueError(f"outcome must be one of {OUTCOMES}")
+        from memory.intelligence.memory_extractor import redact
+        summary = redact(summary)
+        goal = redact(goal) if goal else goal
+        error = redact(error) if error else error
+        resolution = redact(resolution) if resolution else resolution
         if importance is None:  # failures and fixes teach more than routine successes
             importance = 0.7 if outcome == "failure" or error else 0.4
         ended = ended_at or iso(now_dt())

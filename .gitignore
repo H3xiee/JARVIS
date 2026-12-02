@@ -93,3 +93,8 @@ scripts/*
 
 node_modules/
 frontend/app.html.bak
+
+# Generated evaluation output: large, duplicated, and contains raw transcripts
+evaluation/results/
+evaluation/live_validation/transcripts.md
+evaluation/__pycache__/

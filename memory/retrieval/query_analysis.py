@@ -13,7 +13,7 @@ INTENTS = ("continuation", "how_to", "commitment", "preference", "history", "les
 # order = priority when several match (the first one is the request's main intent)
 _PATTERNS = [
     ("continuation", r"\b(continue|resume|pick (?:it |this )?(?:back )?up|carry on|keep working|get back to|back to work on|"
-                     r"where (?:were|did) (?:we|i) (?:leave|stop|get)|left off)\b"),
+                     r"where were we|where did we (?:leave off|stop|get to)|where did i leave off|left off)\b"),
     ("how_to", r"\bhow (?:do|did|can|should|to) (?:i |we |you )?\b|\b(?:steps|workflow|procedure|instructions)\b"),
     ("commitment", r"\b(?:remind|promised?|due|deadline|to-?do|follow(?:ing)? up|owe|commit(?:ted|ment)s?|"
                    r"pending|need to|supposed to|have to do)\b"),

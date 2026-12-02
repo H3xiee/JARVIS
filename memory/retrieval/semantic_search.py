@@ -115,7 +115,7 @@ def get_embedder(kind: Optional[str] = None):
 def _embed_text(rec) -> str:
     """What gets embedded: the statement plus the few structured words that describe it."""
     extra = [rec.category.replace("_", " ")]
-    for key in ("name", "trigger", "goal", "context", "subject", "predicate"):
+    for key in ("name", "trigger", "goal", "context", "subject", "predicate", "error", "resolution"):
         v = rec.data.get(key)
         if isinstance(v, str) and v and v.lower() not in rec.content.lower():
             extra.append(v.replace("_", " "))

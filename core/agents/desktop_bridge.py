@@ -20,6 +20,7 @@ On timeout or any error the request falls through to the chat path.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import threading
 import time
@@ -89,6 +90,7 @@ class AgentBridge:
         self,
         speak_fn: Callable[[str], Any],
         *,
+        speak_response_fn: Optional[Callable[[str, dict], Any]] = None,
         display_fn: Optional[Callable[[str], Any]] = None,
         is_busy_fn: Optional[Callable[[], bool]] = None,
         salutation_fn: Optional[Callable[[], Optional[str]]] = None,
@@ -111,6 +113,7 @@ class AgentBridge:
             phrase_fn = phrase_agent_line
 
         self._speak_fn = speak_fn
+        self._speak_response_fn = speak_response_fn
         self._display_fn = display_fn
         self._is_busy_fn = is_busy_fn
         self._salutation_fn = salutation_fn
@@ -123,6 +126,7 @@ class AgentBridge:
         self.narration = NarrationQueue(
             event_bus,
             tts_speak_fn=self._speak_line,
+            tts_metadata_fn=self._speak_line_with_metadata,
             persona_phrase_fn=self._phrase,
             **(narration_kwargs or {}),
         )
@@ -260,3 +264,32 @@ class AgentBridge:
             except Exception as exc:
                 print(f"[agents] display failed ({type(exc).__name__})")
         self._speak_fn(text)
+
+    def _speak_line_with_metadata(self, text: str, metadata: dict) -> None:
+        """Deliver the same narration line and its style metadata to the TTS path."""
+        if not text or self._stopping.is_set():
+            return
+        if self._is_busy_fn is not None:
+            deadline = time.monotonic() + self.busy_wait_max
+            while not self._stopping.is_set() and time.monotonic() < deadline:
+                try:
+                    if not self._is_busy_fn():
+                        break
+                except Exception:
+                    break
+                time.sleep(self.busy_poll)
+        if self._stopping.is_set():
+            return
+        if self._display_fn is not None:
+            try:
+                params = inspect.signature(self._display_fn).parameters
+                if len(params) >= 2:
+                    self._display_fn(text, metadata)
+                else:
+                    self._display_fn(text)
+            except Exception as exc:
+                print(f"[agents] display failed ({type(exc).__name__})")
+        if self._speak_response_fn is not None:
+            self._speak_response_fn(text, metadata)
+        else:
+            self._speak_fn(text)

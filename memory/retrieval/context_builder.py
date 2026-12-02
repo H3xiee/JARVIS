@@ -57,6 +57,8 @@ def _date(ts: Optional[str]) -> str:
 
 def render_line(rec, include_ids: bool = True) -> str:
     text = rec.content
+    if rec.type == "episodic" and rec.data.get("error"):
+        text += f" — error: {rec.data['error']}"
     if rec.type == "episodic" and rec.data.get("resolution"):
         text += f" — fixed by: {rec.data['resolution']}"
     if rec.type == "prospective" and rec.data.get("due_at"):

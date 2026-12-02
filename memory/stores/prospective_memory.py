@@ -53,6 +53,54 @@ class ProspectiveMemory(Store):
         due = to_utc_iso(due_at)
         return self.repo.update(memory_id, reason="rescheduled", data={"due_at": due, "remind_at": due})
 
+    def link_task(self, memory_id: str, task_id: str) -> MemoryRecord:
+        """Link a pending intention to an authoritative TaskManager task id."""
+        rec = self.repo.get(memory_id)
+        if rec is None or rec.type != self.TYPE or rec.data.get("state") != "pending":
+            raise KeyError(f"pending intention not found: {memory_id}")
+        task_id = str(task_id or "").strip()
+        if not task_id:
+            raise ValueError("task_id is required")
+        current = rec.data.get("task_id")
+        if current and current != task_id and rec.data.get("task_state") in ("RUNNING", "BLOCKED"):
+            raise ValueError(f"intention is already linked to active task {current}")
+        task_ids = list(rec.data.get("task_ids", []))
+        if task_id not in task_ids:
+            task_ids.append(task_id)
+        return self.repo.update(memory_id, reason="task linked", actor="task_manager",
+                                data={"task_id": task_id, "task_ids": task_ids, "task_state": "RUNNING",
+                                      "task_started_at": iso(now_dt())})
+
+    def record_task_outcome(self, memory_id: str, task_id: str, state: str,
+                            note: Optional[str] = None) -> MemoryRecord:
+        """Record a linked task outcome; failures and blocks leave the intention pending."""
+        state = str(state or "").upper()
+        if state not in {"COMPLETED", "FAILED", "CANCELLED", "BLOCKED"}:
+            raise ValueError(f"unsupported task outcome: {state}")
+        rec = self.repo.get(memory_id)
+        if rec is None or rec.type != self.TYPE:
+            raise KeyError(memory_id)
+        task_ids = list(rec.data.get("task_ids", []))
+        if task_id != rec.data.get("task_id") and task_id not in task_ids:
+            raise ValueError("task id is not linked to this intention")
+        if (rec.data.get("task_state") == state
+                and rec.data.get("task_outcome_note", "") == str(note or "")
+                and rec.data.get("state") == {"COMPLETED": "done", "CANCELLED": "cancelled"}.get(
+                    state, "pending")):
+            return rec
+        now = iso(now_dt())
+        intention_state = {"COMPLETED": "done", "CANCELLED": "cancelled"}.get(
+            state, rec.data.get("state", "pending"))
+        tags = [t for t in rec.tags if not t.startswith("state:")] + [f"state:{intention_state}"]
+        data = {"task_id": task_id, "task_state": state, "task_outcome_at": now}
+        if note:
+            data["task_outcome_note"] = str(note)[:300]
+        changes = {"data": data, "tags": tags}
+        if intention_state in ("done", "cancelled"):
+            changes.update(status="archived", valid_to=now)
+            changes["data"].update({"state": intention_state, f"{intention_state}_at": now})
+        return self.repo.update(memory_id, reason=f"task {state.lower()}", actor="task_manager", **changes)
+
     def pending(self, owner: Optional[str] = None, counterpart: Optional[str] = None) -> List[MemoryRecord]:
         """Open commitments, soonest due first (undated ones last)."""
         rows = self.repo.find(type=self.TYPE, tag="state:pending", limit=1000)

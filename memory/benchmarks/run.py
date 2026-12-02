@@ -95,6 +95,8 @@ class CaseRunner:
         self.tokens = 0
         self.tp = self.returned = self.expected = self.found = 0
         self.incorrect = 0
+        self.personal_memory_checks = self.personal_memory_leaks = 0
+        self.context_checks = self.context_passed = 0
 
     def close(self):
         try:
@@ -170,6 +172,51 @@ class CaseRunner:
                     from memory.maintenance.memory_cleanup import forget_everywhere
                     self.last_report = forget_everywhere(self.mm, text=op.get("text"), entity=op.get("entity"),
                                                          include_legacy=False, purge_backups=op.get("backups", False))
+                elif kind == "consolidation_retry":
+                    import memory.intelligence.memory_consolidation as consolidation
+                    session = op.get("session")
+                    stage = op.get("stage", "extract")
+                    self.mm.consolidator.use_llm = False  # fixture recovery stays local and repeatable
+                    if stage == "extract":
+                        target, original = consolidation.memory_extractor, consolidation.memory_extractor.extract
+                        failed = False
+                        def fail_once(*args, **kwargs):
+                            nonlocal failed
+                            if not failed:
+                                failed = True
+                                raise OSError("fixture extraction failure")
+                            return original(*args, **kwargs)
+                        target.extract = fail_once
+                        try:
+                            first = self.mm.consolidate(session)
+                        finally:
+                            target.extract = original
+                    elif stage == "persist":
+                        target, original = self.mm.consolidator, self.mm.consolidator._apply
+                        failed = False
+                        def fail_once(*args, **kwargs):
+                            nonlocal failed
+                            if not failed:
+                                failed = True
+                                raise OSError("fixture persistence failure")
+                            return original(*args, **kwargs)
+                        target._apply = fail_once
+                        try:
+                            first = self.mm.consolidate(session)
+                        finally:
+                            target._apply = original
+                    else:
+                        raise ValueError(f"unknown consolidation failure stage {stage}")
+                    second = self.mm.consolidate(session)
+                    self.last_retry = {"first": first, "second": second}
+                    self.last_report = second
+                elif kind == "mark_expired":
+                    rec = self.mm.get(self._ref(op["memory"]))
+                    if rec is None:
+                        raise KeyError(op["memory"])
+                    self.mm.repo.update(rec.memory_id, actor="benchmark", reason="fixture expiration",
+                                        expires_at=_when(op["expires_at"]))
+                    self.last_report = {"expired": self.mm.repo.expire(_when(op.get("now", "$now")))}
                 elif kind == "backup":
                     from memory.maintenance.memory_backup import backup
                     backup(self.mm, label="bench")
@@ -230,6 +277,11 @@ class CaseRunner:
         found = [w for w in want if any(w in t for t in texts)]
         relevant = sum(1 for t in texts if any(w in t for w in want)) if want else 0
         leaked = [b for b in banned if any(b in t for t in texts)]
+        personal = [w.lower() for w in check.get("personal_absent", [])]
+        personal_leaked = [w for w in personal if any(w in t for t in texts)]
+        self.personal_memory_checks += len(personal)
+        self.personal_memory_leaks += len(personal_leaked)
+        leaked.extend(personal_leaked)
         self.expected += len(want)
         self.found += len(found)
         if want:
@@ -315,6 +367,8 @@ class CaseRunner:
             missing_sections = [s for s in c.get("sections", []) if s not in pkg.sections]
             over = pkg.tokens > c.get("max_tokens", 10 ** 9)
             ok = res["ok"] and not missing_sections and not over
+            self.context_checks += 1
+            self.context_passed += int(ok)
             return {"ok": ok, "missing": res["missing"] + missing_sections + (["over budget"] if over else []),
                     "leaked": res["leaked"]}
         if kind == "agent_context":
@@ -323,11 +377,19 @@ class CaseRunner:
             pkg = agent_memory(c["agent"], self.mm).context(c["query"])
             self.latencies.append((time.perf_counter() - t0) * 1000)
             self.tokens += pkg.tokens
-            return self._score([pkg.text.lower()], c)
+            result = self._score([pkg.text.lower()], c)
+            self.context_checks += 1
+            self.context_passed += int(result["ok"])
+            return result
         if kind == "consolidation_report":
             rep = getattr(self, "last_report", {}) or {}
             texts = [json.dumps(rep.get(c["field"], ""), default=str).lower()]
             return self._score(texts, c)
+        if kind == "consolidation_retry":
+            retry = getattr(self, "last_retry", {})
+            first, second = retry.get("first", {}), retry.get("second", {})
+            ok = bool(first.get("retryable")) and bool(second.get("stored")) and not second.get("retryable")
+            return {"ok": ok, "missing": [] if ok else ["retry after failed consolidation"], "leaked": []}
         if kind == "agent_recall":
             from memory.core.agent_memory import agent_memory
             recs = agent_memory(c["agent"], self.mm).recall(c["query"], explicit=c.get("explicit", False))
@@ -363,8 +425,11 @@ def run(names: Optional[List[str]] = None, recall: Callable = default_recall,
         capabilities=None) -> Dict[str, Any]:
     capabilities = detected_capabilities() if capabilities is None else capabilities
     results, lat, totals = [], [], {"tp": 0, "returned": 0, "expected": 0, "found": 0, "incorrect": 0,
-                                     "write_failures": 0, "tokens": 0, "checks": 0}
+                                     "write_failures": 0, "tokens": 0, "checks": 0,
+                                     "personal_checks": 0, "personal_leaks": 0,
+                                     "context_checks": 0, "context_passed": 0}
     dup_rates = []
+    dimensions: Dict[str, Dict[str, int]] = {}
     for case in load_cases(names):
         missing = sorted(set(case.get("requires", [])) - set(capabilities))
         if missing:
@@ -388,9 +453,17 @@ def run(names: Optional[List[str]] = None, recall: Callable = default_recall,
                      ("checks", len(checks))):
             totals[k] += v
         lat += r.latencies
+        totals["personal_checks"] += r.personal_memory_checks
+        totals["personal_leaks"] += r.personal_memory_leaks
+        totals["context_checks"] += r.context_checks
+        totals["context_passed"] += r.context_passed
         ok = all(c["ok"] for c in checks) and not r.write_failures
         results.append({"id": case["id"], "status": "pass" if ok else "fail", "behaviour": case.get("behaviour"),
                         "checks": [c for c in checks if not c["ok"]] if not ok else []})
+        for dimension in case.get("dimensions", []):
+            row = dimensions.setdefault(dimension, {"cases": 0, "passed": 0})
+            row["cases"] += 1
+            row["passed"] += int(ok)
     ran = [r for r in results if r["status"] != "pending"]
     metrics = {
         "pass_rate": round(sum(r["status"] == "pass" for r in ran) / len(ran), 4) if ran else 0.0,
@@ -402,6 +475,20 @@ def run(names: Optional[List[str]] = None, recall: Callable = default_recall,
         "latency_ms_p50": round(statistics.median(lat), 2) if lat else 0.0,
         "latency_ms_max": round(max(lat), 2) if lat else 0.0,
         "context_tokens": totals["tokens"],
+        "context_relevance": round(totals["context_passed"] / totals["context_checks"], 4)
+        if totals["context_checks"] else 1.0,
+        "cross_session_recall": round(dimensions.get("cross_session_recall", {}).get("passed", 0) /
+                                       dimensions.get("cross_session_recall", {}).get("cases", 1), 4),
+        "memory_write_precision": round(dimensions.get("memory_write_precision", {}).get("passed", 0) /
+                                        dimensions.get("memory_write_precision", {}).get("cases", 1), 4),
+        "contradiction_handling": round(dimensions.get("contradiction_handling", {}).get("passed", 0) /
+                                        dimensions.get("contradiction_handling", {}).get("cases", 1), 4),
+        "consolidation_reliability": round(dimensions.get("consolidation_reliability", {}).get("passed", 0) /
+                                           dimensions.get("consolidation_reliability", {}).get("cases", 1), 4),
+        "irrelevant_personal_memory_retrieval_rate": round(totals["personal_leaks"] /
+                                                            totals["personal_checks"], 4)
+        if totals["personal_checks"] else 0.0,
+        "dimension_cases": dimensions,
         "cases": {"pass": sum(r["status"] == "pass" for r in results), "fail": sum(r["status"] == "fail" for r in results),
                   "pending": sum(r["status"] == "pending" for r in results)},
     }

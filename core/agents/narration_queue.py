@@ -19,6 +19,7 @@ import inspect
 import itertools
 import random
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -59,6 +60,7 @@ class NarrationQueue:
         persona_phrase_fn: Callable[[str, dict], str],
         active_tasks_ref: Optional[dict] = None,
         *,
+        tts_metadata_fn: Optional[Callable[[str, dict], Any]] = None,
         idle_min: float = 8.0,
         idle_max: float = 14.0,
         min_gap: float = 2.5,
@@ -69,6 +71,7 @@ class NarrationQueue:
             raise ValueError("need 0 < idle_min <= idle_max")
         self.event_bus = event_bus
         self.tts_speak_fn = tts_speak_fn
+        self.tts_metadata_fn = tts_metadata_fn
         self.persona_phrase_fn = persona_phrase_fn
         # Shared reference to the supervisor's in-flight task dict (read-only here).
         self.active_tasks_ref = active_tasks_ref if active_tasks_ref is not None else {}
@@ -87,6 +90,7 @@ class NarrationQueue:
         self._backlog: list[tuple[int, _Line]] = []  # lines enqueued before start()
         self._backlog_lock = threading.Lock()
         self._concluded: set[str] = set()  # task_ids whose final answer was already spoken
+        self._recent_lines = deque(maxlen=8)
 
         event_bus.subscribe("agent_progress", self._on_progress_event)
 
@@ -256,7 +260,8 @@ class NarrationQueue:
             await self._speak(line)
 
     async def _speak(self, line: _Line) -> None:
-        context = {"kind": line.kind, "task_id": line.task_id, **line.context}
+        context = {"kind": line.kind, "task_id": line.task_id,
+                   "recent_lines": list(self._recent_lines), **line.context}
         try:
             text = await self._phrase(line.fact, context)
         except Exception as exc:
@@ -264,8 +269,22 @@ class NarrationQueue:
             return
         if not text:
             return
+        self._recent_lines.append(text)
+        metadata = {
+            "delivery": {"confirmation": "firm", "failure": "neutral"}.get(line.kind, "warm" if line.kind == "filler" else "calm"),
+            "emotion": "concerned" if line.kind == "failure" else "neutral",
+            "priority": "high" if line.kind in {"confirmation", "failure"} else "normal",
+            "should_speak": True,
+            "kind": line.kind,
+            "response_mode": "full_response",
+            "acknowledgement": False,
+            "source": "supervisor_notification",
+        }
         try:
-            await asyncio.to_thread(self.tts_speak_fn, text)
+            if self.tts_metadata_fn:
+                await asyncio.to_thread(self.tts_metadata_fn, text, metadata)
+            else:
+                await asyncio.to_thread(self.tts_speak_fn, text)
         except Exception as exc:
             print(f"[narration] TTS failed ({type(exc).__name__})")
         finally:

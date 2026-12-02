@@ -45,7 +45,7 @@ def _needs_gui_fallback():
         pass
     return True
 
-if _needs_gui_fallback():
+if os.name != "nt" and _needs_gui_fallback():
     if sys.prefix != sys.base_prefix:
         print("[jarvis] Note: Missing GUI backend bindings (PyGObject / python3-gi or PyQt5) in virtual environment.")
         print("      To enable desktop GUI, install: pip install PyGObject  (or: pip install PyQt5)")

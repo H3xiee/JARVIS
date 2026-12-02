@@ -28,6 +28,9 @@ _MEM_COLS = ("memory_id", "type", "category", "content", "content_hash", "entity
 _ORDER = {"updated": "updated_at DESC", "created": "created_at DESC", "importance": "importance DESC, updated_at DESC",
           "oldest": "created_at ASC"}
 _FTS_TOKEN = re.compile(r"[\w']+", re.UNICODE)
+_FTS_STOP_WORDS = frozenset("""a an and are as at be been but by can could did do does for from had has have he her here
+    him his how i if in into is it its me my no not of on or our she so that the their them there these they this
+    those to was we were what when where which who why will with would you your""".split())
 
 ChangeListener = Callable[[str, MemoryRecord], None]
 
@@ -334,7 +337,8 @@ class MemoryRepository:
         """Keyword search (SQLite FTS5, BM25-ranked, stemmed). Any word may match;
         records matching more / rarer words rank first. Each result carries
         data['_score'] (higher = better)."""
-        tokens = [t for t in _FTS_TOKEN.findall(str(query or "").lower()) if len(t) > 1]
+        tokens = [t for t in _FTS_TOKEN.findall(str(query or "").lower())
+                  if len(t) > 1 and t not in _FTS_STOP_WORDS]
         if not tokens:
             return []
         match = " OR ".join('"' + t.replace('"', '') + '"' for t in dict.fromkeys(tokens))

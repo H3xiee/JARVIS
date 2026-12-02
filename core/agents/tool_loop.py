@@ -98,10 +98,14 @@ class ToolLoop:
         if context_lines:
             extra = "\n" + "\n".join(context_lines)
             self.provenance.add_trusted(context_lines)
-        self.messages: List[dict] = [
-            {"role": "system", "content": LOOP_SYSTEM.format(nonce=self.nonce, now=datetime.now().strftime("%A %d %B %Y, %H:%M"),
-                                                             extra=extra)},
-        ]
+        from narrative.personality_engine import get_personality_engine
+        personality = get_personality_engine()
+        system_text = LOOP_SYSTEM.format(
+            nonce=self.nonce,
+            now=datetime.now().strftime("%A %d %B %Y, %H:%M"),
+            extra=extra,
+        ) + "\n\n" + personality.shared_style_text(personality.profile)
+        self.messages: List[dict] = [{"role": "system", "content": system_text}]
         if origin == "user":
             self.messages.append({"role": "user", "content": goal})
         else:

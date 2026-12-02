@@ -139,5 +139,9 @@ def softmax_gap(ranked: List[RankedMemory], ratio: float = 0.25) -> List[RankedM
     if not ranked:
         return ranked
     best = ranked[0].score
-    return [r for r in ranked if r.score >= best * ratio or r.reasons and "forced" in r.reasons]
+    # A one-hop graph neighbour is a deliberate structural match. Its graph
+    # signal is intentionally weaker than lexical/vector matches, so the gap
+    # filter must not erase it after candidate gathering.
+    return [r for r in ranked if r.score >= best * ratio or r.reasons and
+            ("forced" in r.reasons or "graph" in r.reasons)]
 

@@ -1,8 +1,11 @@
 import threading
 import time
+import logging
 from typing import Dict, List, Optional, Any
 from core.task import Task, TaskState, TaskType, TaskFinding
 from core.event_bus import get_event_bus
+
+logger = logging.getLogger(__name__)
 
 class TaskManager:
     _instance = None
@@ -17,9 +20,16 @@ class TaskManager:
                 cls._instance._bus = get_event_bus()
             return cls._instance
 
-    def create_task(self, type_: str, title: str, data: Optional[Dict[str, Any]] = None) -> Task:
+    def create_task(self, type_: str, title: str, data: Optional[Dict[str, Any]] = None,
+                    intention_id: Optional[str] = None) -> Task:
+        task_data = dict(data or {})
+        intention_id = intention_id or task_data.get("memory_intention_id")
+        task = Task(type=type_, title=title, data=task_data)
+        if intention_id:
+            task.data["memory_intention_id"] = str(intention_id)
+            from memory.core.memory_manager import get_memory
+            get_memory().prospective.link_task(str(intention_id), task.task_id)
         with self._lock:
-            task = Task(type=type_, title=title, data=data or {})
             self._tasks[task.task_id] = task
             self._active_task_id = task.task_id
 
@@ -27,6 +37,42 @@ class TaskManager:
         self._bus.emit("task.created", payload)
         self.update_state(task.task_id, TaskState.RUNNING.value, "Task started...")
         return task
+
+    def create_task_for_intention(self, intention_id: str, type_: str = TaskType.GENERIC_SKILL.value,
+                                  title: Optional[str] = None, data: Optional[Dict[str, Any]] = None) -> Task:
+        """Promote one pending intention into the existing TaskManager lifecycle."""
+        from memory.core.memory_manager import get_memory
+        intention = get_memory().repo.get(str(intention_id))
+        if intention is None or intention.type != "prospective" or intention.data.get("state") != "pending":
+            raise KeyError(f"pending intention not found: {intention_id}")
+        return self.create_task(type_, title or intention.content, data, intention_id=str(intention_id))
+
+    def _record_linked_outcome(self, task: Task, state: str, note: str = "") -> None:
+        intention_id = task.data.get("memory_intention_id")
+        if not intention_id:
+            return
+        try:
+            from memory.core.memory_manager import get_memory
+            mm = get_memory()
+            mm.prospective.record_task_outcome(intention_id, task.task_id, state, note)
+            reference = f"task:{task.task_id}:{state.lower()}"
+            with mm.repo._lock:
+                exists = mm.repo.raw().execute(
+                    "SELECT 1 FROM memory_sources WHERE reference=? LIMIT 1", (reference,)
+                ).fetchone()
+            if exists:
+                return
+            outcome = {"COMPLETED": "success", "FAILED": "failure", "CANCELLED": "cancelled",
+                       "BLOCKED": "blocked"}[state]
+            mm.episodic.record(
+                f"Task {state.lower()}: {task.title}" + (f" — {note}" if note else ""),
+                outcome=outcome, agent="task_manager", goal=task.title,
+                details={"task_id": task.task_id, "intention_id": intention_id, "task_state": state},
+                error=note if state == "FAILED" else None,
+                source="system", reference=reference,
+            )
+        except Exception as exc:
+            logger.warning("Could not persist linked task outcome (%s)", type(exc).__name__)
 
     def update_state(self, task_id: str, state: str, message: str = ""):
         task = self.get_task(task_id)
@@ -110,6 +156,8 @@ class TaskManager:
             if extra_data:
                 task.data.update(extra_data)
 
+        self._record_linked_outcome(task, TaskState.COMPLETED.value, task.summary)
+
         payload = {
             "task_id": task_id,
             "summary": task.summary,
@@ -126,12 +174,36 @@ class TaskManager:
             task.summary = f"Failed: {error_msg}"
             task.updated_at = time.time()
 
+        self._record_linked_outcome(task, TaskState.FAILED.value, error_msg)
+
         payload = {
             "task_id": task_id,
             "error": error_msg,
             "task": task.to_dict()
         }
         self._bus.emit("task.failed", payload)
+
+    def cancel_task(self, task_id: str, reason: str = "Cancelled by operator"):
+        task = self.get_task(task_id)
+        if not task:
+            return
+        with self._lock:
+            task.state = TaskState.CANCELLED.value
+            task.summary = reason
+            task.updated_at = time.time()
+        self._record_linked_outcome(task, TaskState.CANCELLED.value, reason)
+        self._bus.emit("task.cancelled", {"task_id": task_id, "reason": reason, "task": task.to_dict()})
+
+    def block_task(self, task_id: str, reason: str):
+        task = self.get_task(task_id)
+        if not task:
+            return
+        with self._lock:
+            task.state = TaskState.BLOCKED.value
+            task.summary = reason
+            task.updated_at = time.time()
+        self._record_linked_outcome(task, TaskState.BLOCKED.value, reason)
+        self._bus.emit("task.blocked", {"task_id": task_id, "reason": reason, "task": task.to_dict()})
 
     def minimize_task(self, task_id: Optional[str] = None):
         target_id = task_id or self._active_task_id

@@ -47,6 +47,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from core.redaction import redact_secrets
 from core.agents.base_agent import AgentResult, BaseAgent, RiskTier
 from core.agents.narration_queue import (
     PRIORITY_CONFIRMATION,
@@ -116,11 +117,7 @@ AUDIT_MEMORY: List[dict] = []  # always populated (tests and runtime); capped
 
 def _redact(value: Any) -> Any:
     if isinstance(value, str):
-        try:
-            from narrative.jarvis_voice import redact_secrets
-            return redact_secrets(value)
-        except Exception:
-            return value
+        return redact_secrets(value)
     if isinstance(value, dict):
         return {k: _redact(v) for k, v in value.items() if not callable(v)}
     if isinstance(value, (list, tuple)):

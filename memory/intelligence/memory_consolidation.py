@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import calendar
 import logging
+import os
 import re
 import threading
 from datetime import datetime, timedelta
@@ -29,10 +30,12 @@ from typing import Any, Dict, List, Optional
 
 from memory.intelligence import contradiction_detector, importance_scorer, memory_extractor, memory_reflector
 from memory.intelligence.entity_resolver import EntityResolver
+from memory.intelligence.consolidation_lease import ConsolidationLease
 from memory.core.memory_types import MemoryRecord, MemorySource, to_utc_iso
 
 logger = logging.getLogger(__name__)
 CHECKPOINT = "consolidated_message_id"
+SESSION_CHECKPOINT_PREFIX = CHECKPOINT + ":"
 NEAR_DUPLICATE = 0.9
 
 _WEEKDAYS = {d.lower(): i for i, d in enumerate(calendar.day_name)}
@@ -97,38 +100,86 @@ class MemoryConsolidator:
 
     # ── 1. collect ─────────────────────────────────────────────
     def _new_messages(self, session_id: Optional[str]) -> List[Dict[str, Any]]:
-        last = int(self.repo.get_meta(CHECKPOINT) or 0)
-        sql = ("SELECT message_id, session_id, role, content, at FROM session_messages WHERE message_id > ? "
-               "AND role = 'user'")
-        params: list = [last]
+        sql = "SELECT message_id, session_id, role, content, at FROM session_messages WHERE role = 'user'"
+        params: list = []
         if session_id:
             sql += " AND session_id = ?"
             params.append(session_id)
         with self.repo._lock:
-            return [dict(r) for r in self.repo.raw().execute(sql + " ORDER BY message_id", params).fetchall()]
+            rows = [dict(r) for r in self.repo.raw().execute(sql + " ORDER BY message_id", params).fetchall()]
+        checkpoints = {sid: self._checkpoint(sid) for sid in {r["session_id"] for r in rows}}
+        return [r for r in rows if int(r["message_id"]) > checkpoints[r["session_id"]]]
+
+    def _checkpoint_key(self, session_id: str) -> str:
+        return SESSION_CHECKPOINT_PREFIX + str(session_id)
+
+    def _checkpoint(self, session_id: str) -> int:
+        try:
+            return int(self.repo.get_meta(self._checkpoint_key(session_id)) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _candidate_already_persisted(self, reference: str, legacy_reference: str, evidence: str) -> bool:
+        with self.repo._lock:
+            row = self.repo.raw().execute(
+                "SELECT 1 FROM memory_sources WHERE reference=? OR (reference=? AND excerpt=?) LIMIT 1",
+                (reference, legacy_reference, str(evidence or "")[:500]),
+            ).fetchone()
+        return row is not None
 
     # ── run ────────────────────────────────────────────────────
     def run(self, session_id: Optional[str] = None) -> Dict[str, Any]:
         if not self._lock.acquire(blocking=False):
             return {"skipped": "already running"}
         try:
+            duration = float(os.environ.get("JARVIS_MEMORY_CONSOLIDATION_LEASE_SECONDS", "30"))
+        except (TypeError, ValueError):
+            duration = 30.0
+        lease = None
+        leased = False
+        try:
+            lease = ConsolidationLease(self.repo, duration=duration)
+            leased, retry_after = lease.acquire()
+            if not leased:
+                return {"skipped": "consolidation lease held", "retry_after": round(retry_after, 3)}
             return self._run(session_id)
         finally:
+            if lease is not None and leased:
+                lease.release()
             self._lock.release()
 
     def _run(self, session_id: Optional[str]) -> Dict[str, Any]:
         report: Dict[str, Any] = {"messages": 0, "stored": [], "skipped": [], "corrected": [], "disputed": [],
-                                  "sessions": [], "lessons": [], "insights": [], "merged": 0, "expired": 0}
+                                  "sessions": [], "lessons": [], "insights": [], "merged": 0, "expired": 0,
+                                  "retryable": []}
         messages = self._new_messages(session_id)
         report["messages"] = len(messages)
+        blocked_sessions = set()
         for msg in messages:
-            ref = f"{msg['session_id']}:{msg['message_id']}"
-            for cand in memory_extractor.extract(msg["content"], reference=ref, use_llm=self.use_llm, llm=self.llm):
-                self._consolidate(cand, msg, report)
-        if messages:
-            top = max(m["message_id"] for m in messages)
-            if top > int(self.repo.get_meta(CHECKPOINT) or 0):
-                self.repo.set_meta(CHECKPOINT, str(top))
+            sid = msg["session_id"]
+            if sid in blocked_sessions:
+                continue
+            base_ref = f"{sid}:{msg['message_id']}"
+            try:
+                candidates = memory_extractor.extract(
+                    msg["content"], reference=base_ref, use_llm=self.use_llm, llm=self.llm,
+                )
+                for index, cand in enumerate(candidates):
+                    # A stable per-candidate source reference makes crash/replay safe even
+                    # when one message produces several memories.
+                    cand.reference = f"{base_ref}:{index}"
+                    if self._candidate_already_persisted(cand.reference, base_ref, cand.evidence):
+                        continue
+                    if not self._consolidate(cand, msg, report):
+                        raise RuntimeError("candidate persistence failed")
+                # Advance only after extraction and every candidate write for this
+                # session message succeeded. Other sessions keep independent cursors.
+                self.repo.set_meta(self._checkpoint_key(sid), str(msg["message_id"]))
+            except Exception as exc:
+                logger.warning("[memory] consolidation message %s failed: %s", base_ref, type(exc).__name__)
+                report["retryable"].append({"session_id": sid, "message_id": msg["message_id"],
+                                            "error": type(exc).__name__})
+                blocked_sessions.add(sid)
         report["sessions"] = self.summarise_sessions(session_id)
         refl = memory_reflector.reflect(self.mm)
         report["lessons"], report["insights"] = refl["lessons"], refl["insights"]
@@ -141,27 +192,28 @@ class MemoryConsolidator:
         return report
 
     # ── 2-4. one candidate ─────────────────────────────────────
-    def _consolidate(self, c, msg: Dict[str, Any], report: Dict[str, Any]):
+    def _consolidate(self, c, msg: Dict[str, Any], report: Dict[str, Any]) -> bool:
         mentioned = self.resolver.mentions(c.content)
         if not importance_scorer.worth_storing(c, known_entity=bool(mentioned)):
             report["skipped"].append({"kind": c.kind, "content": c.content, "why": "not important enough"})
-            return
+            return True
         importance = importance_scorer.score(c, known_entity=bool(mentioned))
         when = msg.get("at")
         common = dict(source_type=c.source_type, reference=c.reference, excerpt=c.evidence[:300],
                       importance=importance, created_at=when, actor="consolidation")
         try:
             rec = self._apply(c, mentioned, common, report)
+            if rec is not None and c.meta.get("private") and "private" not in rec.tags:
+                rec = self.repo.update(rec.memory_id, actor="consolidation", reason="operator asked to keep it private",
+                                       tags=sorted(set(rec.tags) | {"private"}))
         except Exception as exc:
             logger.warning("[memory] consolidation of one item failed: %s", exc)
             report["skipped"].append({"kind": c.kind, "content": c.content, "why": f"error {type(exc).__name__}"})
-            return
+            return False
         if rec is not None:
-            if c.meta.get("private") and "private" not in rec.tags:
-                rec = self.repo.update(rec.memory_id, actor="consolidation", reason="operator asked to keep it private",
-                                       tags=sorted(set(rec.tags) | {"private"}))
             report["stored"].append({"kind": c.kind, "memory_id": rec.memory_id, "content": rec.content,
                                      "private": "private" in rec.tags})
+        return True
 
     def _entity_for(self, c, mentioned) -> Optional[str]:
         if c.entity:
@@ -263,13 +315,15 @@ class MemoryConsolidator:
             summary = s["data"] if s["data"].get("requests") else summarise_messages(msgs)
             if not summary.get("requests"):
                 continue
-            rec = self.mm.episodic.record(f"Conversation: {summary.get('text') or s.get('summary')}",
-                                          outcome="unknown", category="conversation", session_id=s["session_id"],
-                                          started_at=s["started_at"], ended_at=s["ended_at"], source="agent",
-                                          reference=f"session:{s['session_id']}",
-                                          details={"topics": summary.get("topics", []),
-                                                   "targets": summary.get("targets", []),
-                                                   "user_turns": summary.get("user_turns")})
+            ref = f"session:{s['session_id']}"
+            existing = [r for r in self.repo.find(type="episodic", category="conversation", limit=100000)
+                        if r.source.reference == ref]
+            rec = existing[0] if existing else self.mm.episodic.record(
+                f"Conversation: {summary.get('text') or s.get('summary')}",
+                outcome="unknown", category="conversation", session_id=s["session_id"],
+                started_at=s["started_at"], ended_at=s["ended_at"], source="agent", reference=ref,
+                details={"topics": summary.get("topics", []), "targets": summary.get("targets", []),
+                         "user_turns": summary.get("user_turns")})
             data = {**s["data"], **summary, "episode_id": rec.memory_id}
             self.repo.end_session(s["session_id"], ended_at=s["ended_at"], summary=summary.get("text"), data=data)
             out.append(rec.memory_id)
